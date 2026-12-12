@@ -1,0 +1,41 @@
+[server]
+data_dir = "/var/lib/local-agent-mcp"
+max_concurrent_tasks = 1
+max_queued_tasks = 32
+max_queue_wait_secs = 3600
+result_max_bytes = 16384
+artifact_max_bytes = 4194304
+# 停止確認済みの終端タスクの差分と検証ログ抜粋の保持日数
+retention_days = 7
+shutdown_timeout_secs = 30
+
+[opencode]
+base_url = "http://127.0.0.1:4096"
+api_generation = "v2"
+expected_version = "2.5.0"
+agent = "delegated-worker"
+credential_env = "OPENCODE_SERVER_PASSWORD"
+
+[isolation]
+mode = "managed_sandbox"
+adapter = "/usr/local/libexec/local-agent-sandbox"
+
+[models.local-coder]
+provider_id = "delegation-local"
+model_id = "qwen3-coder"
+max_concurrent_tasks = 1
+
+[projects.backend]
+root = "/workspace/backend"
+description = "Backend"
+default_model = "local-coder"
+verification_profile = "rust-default"
+max_concurrent_tasks = 1
+
+[verification_profiles.rust-default]
+steps = [
+  { name = "fmt", program = "cargo", args = ["fmt", "--all", "--", "--check"], timeout_secs = 60, required = true },
+  { name = "check", program = "cargo", args = ["check", "--locked", "--offline", "--all-targets"], timeout_secs = 120, required = true },
+  { name = "test", program = "cargo", args = ["test", "--locked", "--offline"], timeout_secs = 300, required = true },
+  { name = "clippy", program = "cargo", args = ["clippy", "--locked", "--offline", "--all-targets", "--", "-D", "warnings"], timeout_secs = 300, required = true },
+]
