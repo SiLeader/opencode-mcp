@@ -83,6 +83,8 @@ impl FromStr for State {
     }
 }
 
+pub const MAX_TIMEOUT_SECS: u64 = 4 * 60 * 60;
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct TaskSpec {
     pub project_id: String,

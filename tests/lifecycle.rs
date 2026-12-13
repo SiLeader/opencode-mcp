@@ -321,6 +321,49 @@ async fn sessions_run_side_by_side_and_cancelled_work_is_preserved() {
 }
 
 #[tokio::test]
+async fn the_time_limit_stops_the_worker_but_not_the_checks() {
+    let fixture = Fixture::new();
+    let config = fixture.root.join("config.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    let slow = text.replace(
+        r#"args = ["check.sh"], timeout_secs = 5"#,
+        r#"args = ["-c", "sleep 32"], timeout_secs = 60"#,
+    );
+    assert_ne!(slow, text);
+    fs::write(&config, slow).unwrap();
+    let (_first_server, first) = fixture.connect().await;
+    let (_second_server, second) = fixture.connect().await;
+
+    let limited = |instruction| {
+        let mut request = request(instruction, Value::Null);
+        request["timeout_secs"] = json!(30);
+        request
+    };
+    let hanging = call(&first, "local_delegate_task", limited("hang")).await;
+    let checked = call(&second, "local_delegate_task", limited("write")).await;
+    for (client, task, expected) in [
+        (&first, hanging, "timed_out"),
+        (&second, checked, "ready_for_review"),
+    ] {
+        let id = &task["task_id"];
+        let status = timeout(Duration::from_secs(50), async {
+            loop {
+                let status = call(client, "local_get_task_status", json!({"task_id": id})).await;
+                if status["result_available"] == true {
+                    return status;
+                }
+                sleep(Duration::from_millis(200)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(status["state"], expected);
+        let result = result(client, id).await;
+        assert_eq!(result["changed_files"][0]["path"], "answer.txt");
+    }
+}
+
+#[tokio::test]
 async fn work_interrupted_by_a_crash_is_preserved_and_not_resubmitted() {
     let fixture = Fixture::new();
     let (mut server, client) = fixture.connect().await;
