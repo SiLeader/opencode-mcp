@@ -439,7 +439,7 @@ SQLite テーブル: `tasks`, `attempts`, `artifacts`, `verification_results`, `
 
 ### 11.2 再起動・終了
 
-起動時に queued を再スケジュールする。OpenCode はサーバーとともに終了するため、preparing/running/verifying/cancelling だったタスクは途中の変更を保存して interrupted とする。非冪等なプロンプトを無条件に再送しない。SIGTERM または stdio EOF 時には新規受付を停止し、ジョブを中断して最大30秒（設定可能）停止確認する。確認できないジョブは interrupted として記録する。OpenCode はプロセスグループで起動し、MCP が強制終了されても停止する。OpenCode が終了した場合は MCP も終了する。
+起動時に queued を再スケジュールする。OpenCode はサーバーとともに終了するため、preparing/running/verifying/cancelling だったタスクは途中の変更を保存して interrupted とする。非冪等なプロンプトを無条件に再送しない。SIGTERM または stdio EOF 時には新規受付を停止し、ジョブを中断して最大30秒（設定可能）停止確認する。確認できないジョブは interrupted として記録する。OpenCode はプロセスグループで起動し、MCP が強制終了されても停止する。OpenCode が異常終了した場合は、実行中のタスクを interrupted とし、OpenCode を再起動する。起動できない間は最大30秒間隔で再試行し、queued のタスクは待機する。個別のタスクの停止や記録の失敗ではサーバーを終了しない。
 
 ## 12. トークン・リソース予算
 

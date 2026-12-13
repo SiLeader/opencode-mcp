@@ -1,4 +1,7 @@
-use std::time::Duration;
+use std::{
+    sync::{PoisonError, RwLock},
+    time::Duration,
+};
 
 use reqwest::{Method, RequestBuilder, StatusCode, Url};
 use secrecy::{ExposeSecret, SecretString};
@@ -43,7 +46,7 @@ pub enum Completion {
 
 pub struct Client {
     client: reqwest::Client,
-    base: Url,
+    base: RwLock<Url>,
     password: SecretString,
 }
 
@@ -66,13 +69,25 @@ impl Client {
             .map_err(|_| Error::internal())?;
         Ok(Self {
             client,
-            base,
+            base: RwLock::new(base),
             password,
         })
     }
 
+    fn base(&self) -> Url {
+        self.base
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Use a restarted server, which listens on another port.
+    pub(super) fn set_base(&self, base: Url) {
+        *self.base.write().unwrap_or_else(PoisonError::into_inner) = base;
+    }
+
     fn request(&self, method: Method, segments: &[&str]) -> Result<RequestBuilder> {
-        let mut url = self.base.clone();
+        let mut url = self.base();
         url.path_segments_mut()
             .map_err(|_| Error::internal())?
             .clear()
@@ -158,15 +173,10 @@ impl Client {
         unreachable!()
     }
 
-    pub async fn version(&self) -> Result<String> {
-        let info: ServerInfo = self.get(&["info"], &[]).await?;
-        Ok(info.version)
-    }
-
     /// Accepts any OpenCode release that still provides the V2 operations used here.
     pub async fn check_operations(&self) -> Result<()> {
         let endpoint = self
-            .base
+            .base()
             .join("/openapi.json")
             .map_err(|_| Error::internal())?;
         let request = self

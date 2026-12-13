@@ -352,22 +352,82 @@ async fn work_interrupted_by_a_crash_is_preserved_and_not_resubmitted() {
 }
 
 #[tokio::test]
-async fn server_exits_when_opencode_dies() {
+async fn opencode_is_restarted_after_a_crash() {
     let fixture = Fixture::new();
     let (mut server, client) = fixture.connect().await;
-    let pid = fixture.state("pids");
-    assert!(
-        Command::new("/bin/kill")
-            .args(["-KILL", pid.trim()])
-            .status()
-            .unwrap()
-            .success()
-    );
-    // The client keeps stdin open, as a real session does.
-    let status = timeout(Duration::from_secs(8), server.wait())
+    for crash in 1..=2 {
+        let task = delegate(&client, "hang", Value::Null).await;
+        let id = &task["task_id"];
+        wait_for(&client, id, "running").await;
+        timeout(Duration::from_secs(5), async {
+            while !fs::read_to_string(fixture.root.join("state/prompts"))
+                .is_ok_and(|prompts| prompts.lines().count() > 2 * (crash - 1))
+            {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
         .await
-        .unwrap()
         .unwrap();
-    assert!(!status.success());
+        let pids = fixture.state("pids");
+        assert_eq!(pids.lines().count(), crash);
+        assert!(
+            Command::new("/bin/kill")
+                .args(["-KILL", pids.lines().last().unwrap()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        wait_for(&client, id, "interrupted").await;
+        let interrupted = result(&client, id).await;
+        assert_eq!(interrupted["changed_files"][0]["path"], "answer.txt");
+
+        // The same connection keeps working.
+        let next = delegate(&client, "write", Value::Null).await;
+        wait_for(&client, &next["task_id"], "needs_revision").await;
+    }
+
+    // Tasks wait while OpenCode cannot be started, and run once it can.
+    let binary = fixture.root.join("opencode");
+    let moved = fixture.root.join("opencode.moved");
+    fs::rename(&binary, &moved).unwrap();
+    let pids = fixture.state("pids");
+    Command::new("/bin/kill")
+        .args(["-KILL", pids.lines().last().unwrap()])
+        .status()
+        .unwrap();
+    sleep(Duration::from_millis(500)).await;
+    let waiting = delegate(&client, "write", Value::Null).await;
+    let id = &waiting["task_id"];
+    let status = call(&client, "local_get_task_status", json!({"task_id": id})).await;
+    assert_eq!(status["state"], "queued");
+    assert!(status["warning"].is_string(), "{status}");
+    fs::rename(&moved, &binary).unwrap();
+    wait_for(&client, id, "needs_revision").await;
+
+    client.cancel().await.unwrap();
+    assert!(server.wait().await.unwrap().success());
+    fixture.opencode_stops().await;
+}
+
+#[tokio::test]
+async fn a_task_that_cannot_be_stopped_does_not_block_the_server() {
+    let fixture = Fixture::new();
+    let (mut server, client) = fixture.connect().await;
+    let task = delegate(&client, "hang", Value::Null).await;
+    let id = &task["task_id"];
+    wait_for(&client, id, "running").await;
+    let broken = fixture.root.join("state/broken-interrupt");
+    fs::write(&broken, "").unwrap();
+    call(&client, "local_cancel_task", json!({"task_id": id})).await;
+    wait_for(&client, id, "interrupted").await;
+    server.kill().await.unwrap();
     drop(client);
+
+    let (_server, client) = fixture.connect().await;
+    let next = delegate(&client, "write", Value::Null).await;
+    wait_for(&client, &next["task_id"], "needs_revision").await;
+    // It can still be cleaned up once its stop is confirmed.
+    fs::remove_file(broken).unwrap();
+    let cleanup = json!({"task_id": id, "confirm": true, "discard": true});
+    call(&client, "local_cleanup_task", cleanup).await;
 }

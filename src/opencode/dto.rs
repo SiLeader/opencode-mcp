@@ -57,11 +57,6 @@ pub(super) struct PageCursor {
 }
 
 #[derive(Deserialize)]
-pub(super) struct ServerInfo {
-    pub version: String,
-}
-
-#[derive(Deserialize)]
 pub(super) struct Session {
     pub id: String,
     pub location: Location,

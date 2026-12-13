@@ -4,7 +4,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::{
-    sync::{Mutex, Notify},
+    sync::{Mutex, Notify, watch},
     time::{Instant, sleep, timeout},
 };
 use tokio_util::sync::CancellationToken;
@@ -15,15 +15,23 @@ use crate::{
     config::Config,
     domain::task::{Mode, State, Task, TaskSpec},
     error::{Error, Result},
-    opencode::Client,
+    opencode::{Client, ManagedServer},
     persistence::{Revision, Store},
     workspace::{git, scope::Scope, verification::tail},
 };
+
+/// Whether OpenCode runs, and how many times it has exited.
+#[derive(Clone, Copy)]
+pub(crate) struct Health {
+    pub up: bool,
+    pub exits: u64,
+}
 
 pub struct TaskService {
     pub(crate) config: Config,
     pub(crate) store: Store,
     pub(crate) agent: Client,
+    pub(crate) health: watch::Sender<Health>,
     pub(crate) artifacts: Artifacts,
     pub(crate) worktrees: PathBuf,
     pub(crate) excludes: Option<PathBuf>,
@@ -46,7 +54,6 @@ impl TaskService {
         agent: Client,
         stopping: CancellationToken,
     ) -> anyhow::Result<Self> {
-        agent.check_operations().await?;
         let store = Store::open(&config.server.data_dir.join("tasks.sqlite")).await?;
         let worktrees = config.server.data_dir.join("worktrees");
         tokio::fs::create_dir_all(&worktrees).await?;
@@ -61,6 +68,7 @@ impl TaskService {
             config,
             store,
             agent,
+            health: watch::Sender::new(Health { up: true, exits: 0 }),
             artifacts,
             worktrees,
             changed: Notify::new(),
@@ -131,22 +139,52 @@ impl TaskService {
         Ok(accepted)
     }
 
+    /// Keep OpenCode running. Tasks that were using it are interrupted.
+    pub async fn supervise(&self, opencode: &mut ManagedServer) {
+        loop {
+            opencode.exited().await;
+            tracing::warn!("OpenCode exited and will be restarted; see opencode.log");
+            self.health.send_modify(|health| {
+                health.up = false;
+                health.exits += 1;
+            });
+            let mut delay = Duration::from_secs(1);
+            while let Err(error) = opencode.restart(&self.agent).await {
+                tracing::warn!("OpenCode could not be restarted: {error:#}");
+                sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(30));
+            }
+            self.health.send_modify(|health| health.up = true);
+            self.changed.notify_one();
+        }
+    }
+
     /// Confirm that nothing still runs for this task.
     pub(super) async fn quiesce(&self, task: &Task) -> Result<()> {
-        match timeout(
-            Duration::from_secs(10),
-            self.agent.interrupt(&task.session_id),
-        )
-        .await
-        {
-            Ok(Ok(_)) => Ok(()),
-            Ok(Err(error)) if error.code == "OPENCODE_NOT_FOUND" => Ok(()),
-            Ok(Err(error)) => Err(error),
-            Err(_) => Err(Error::new(
-                "OPENCODE_UNAVAILABLE",
-                "Execution stop could not be confirmed",
-            )),
-        }
+        let interrupt = async {
+            loop {
+                // An exited OpenCode takes its process group with it.
+                if !self.health.borrow().up {
+                    return Ok(());
+                }
+                match self.agent.interrupt(&task.session_id).await {
+                    Ok(_) => return Ok(()),
+                    Err(error) if error.code == "OPENCODE_NOT_FOUND" => return Ok(()),
+                    Err(error) if error.code == "OPENCODE_UNAVAILABLE" => {
+                        sleep(Duration::from_millis(200)).await;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        };
+        timeout(Duration::from_secs(10), interrupt)
+            .await
+            .unwrap_or_else(|_| {
+                Err(Error::new(
+                    "OPENCODE_UNAVAILABLE",
+                    "Execution stop could not be confirmed",
+                ))
+            })
     }
 
     pub async fn status(&self, id: Uuid, wait_secs: u64, revision: Option<i64>) -> Result<Value> {
@@ -181,11 +219,17 @@ impl TaskService {
             State::Running => "implementing",
             _ => task.state.as_str(),
         };
-        Ok(json!({
+        let mut status = json!({
             "task_id": id, "state": task.state, "revision": task.revision, "attempt": task.attempt,
             "phase": phase, "elapsed_secs": elapsed, "poll_after_ms": 3000,
             "result_available": result_available,
-        }))
+        });
+        if task.state == State::Queued && !self.health.borrow().up {
+            status["warning"] = json!(
+                "OpenCode is not running and is being restarted. If this persists, see opencode.log in the server's data directory."
+            );
+        }
+        Ok(status)
     }
 
     pub async fn result(&self, id: Uuid, attempt: Option<u32>) -> Result<Value> {

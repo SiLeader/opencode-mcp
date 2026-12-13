@@ -55,14 +55,14 @@ async fn serve(config: Config, client: Client, opencode: &mut ManagedServer) -> 
         .await?;
     let token = server.cancellation_token();
     let mut termination = signal(SignalKind::terminate())?;
-    let mut scheduler = tokio::spawn(service.run());
+    let mut scheduler = tokio::spawn(Arc::clone(&service).run());
     let mut scheduler_failure = None;
 
     let server_result: Result<()> = tokio::select! {
         result = server.waiting() => result.map(|_| ()).map_err(Into::into),
         interrupted = tokio::signal::ctrl_c() => interrupted.map_err(Into::into),
         _ = termination.recv() => Ok(()),
-        () = opencode.exited() => Err(anyhow::anyhow!("OpenCode exited; see opencode.log in the data directory")),
+        () = service.supervise(opencode) => Ok(()),
         result = &mut scheduler => { scheduler_failure = Some(result); Ok(()) },
     };
     shutdown.cancel();
