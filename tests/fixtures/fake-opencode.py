@@ -87,6 +87,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.reply(200, {"data": []})
             case ("POST", "api", "experimental", "session", id, "wait"):
                 self.reply(503 if id in running else 204)
+            case ("POST", "api", "session", _, "interrupt") if (STATE / "broken-interrupt").exists():
+                self.reply(400)
             case ("POST", "api", "session", id, "interrupt") if id in sessions:
                 interrupted = id in running
                 running.discard(id)

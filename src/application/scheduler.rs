@@ -30,26 +30,27 @@ enum Stop {
 impl TaskService {
     pub async fn run(self: Arc<Self>) -> Result<()> {
         for task in self.store.interrupted().await? {
-            self.quiesce(&task).await?;
-            self.store.confirm_interrupted_stop(&task).await?;
+            let confirmed = match self.quiesce(&task).await {
+                Ok(()) => self.store.confirm_interrupted_stop(&task).await,
+                Err(error) => Err(error),
+            };
+            if let Err(error) = confirmed {
+                tracing::warn!(task_id = %task.task_id, %error, "An earlier stop is still unconfirmed");
+            }
         }
         let mut jobs = JoinSet::new();
         for task in self.store.active().await? {
             let service = Arc::clone(&self);
-            jobs.spawn(async move { service.stop(&task, Stop::Recovery).await });
+            jobs.spawn(async move { service.settle(&task, Stop::Recovery).await });
         }
-        let mut failure = None;
         let mut maintenance = tokio::time::interval(Duration::from_secs(60));
         loop {
-            while let Some(result) = jobs.try_join_next() {
-                if let Err(error) = result.unwrap_or_else(|_| Err(Error::internal())) {
-                    failure.get_or_insert(error);
-                }
-            }
-            if self.stopping.is_cancelled() || failure.is_some() {
+            while jobs.try_join_next().is_some() {}
+            if self.stopping.is_cancelled() {
                 break;
             }
-            let capacity = jobs.len() < self.config.server.max_concurrent_tasks as usize;
+            let capacity = self.health.borrow().up
+                && jobs.len() < self.config.server.max_concurrent_tasks as usize;
             // Once a claim starts, always observe its result and start its owner.
             match self
                 .store
@@ -64,20 +65,12 @@ impl TaskService {
                     continue;
                 }
                 Ok(None) => {}
-                Err(error) => {
-                    failure = Some(error);
-                    break;
-                }
+                Err(error) => tracing::warn!(%error, "Queued tasks could not be read; will retry"),
             }
             tokio::select! {
                 biased;
                 () = self.stopping.cancelled() => break,
-                Some(result) = jobs.join_next(), if !jobs.is_empty() => {
-                    if let Err(error) = result.unwrap_or_else(|_| Err(Error::internal())) {
-                        failure = Some(error);
-                        break;
-                    }
-                },
+                Some(_) = jobs.join_next(), if !jobs.is_empty() => {},
                 _ = maintenance.tick() => {
                     if let Err(error) = self.expire_artifacts().await {
                         tracing::warn!(%error, "Artifact expiration will retry");
@@ -88,12 +81,8 @@ impl TaskService {
             }
         }
         self.stopping.cancel();
-        while let Some(result) = jobs.join_next().await {
-            if let Err(error) = result.unwrap_or_else(|_| Err(Error::internal())) {
-                failure.get_or_insert(error);
-            }
-        }
-        failure.map_or(Ok(()), Err)
+        while jobs.join_next().await.is_some() {}
+        Ok(())
     }
 
     fn eligible(&self, task: &Task, active: &[Task]) -> bool {
@@ -120,26 +109,66 @@ impl TaskService {
                 })
     }
 
-    async fn run_task(&self, task: Task) -> Result<()> {
+    async fn run_task(&self, task: Task) {
+        let mut health = self.health.subscribe();
+        let exits = health.borrow().exits;
+        let started = match self.store.attempt_started_at(&task).await {
+            Ok(started) => started,
+            Err(error) => return self.settle(&task, Stop::Failed(error)).await,
+        };
         let elapsed = jiff::Timestamp::now()
-            .duration_since(self.store.attempt_started_at(&task).await?)
+            .duration_since(started)
             .as_secs()
             .max(0) as u64;
         let remaining = Duration::from_secs(task.spec.timeout_secs.saturating_sub(elapsed));
-        let stop = tokio::select! {
+        let mut stop = tokio::select! {
             biased;
             () = self.stopping.cancelled() => Some(Stop::Shutdown),
+            _ = health.wait_for(|health| health.exits != exits) => Some(Stop::Recovery),
             () = sleep(remaining) => Some(Stop::TimedOut),
             cancelled = self.await_cancel(task.task_id) => {
                 Some(cancelled.err().map_or(Stop::Cancelled, Stop::Failed))
             },
             result = self.execute(&task) => result.err().map(Stop::Failed),
         };
+        if matches!(&stop, Some(Stop::Failed(error)) if error.code == "OPENCODE_UNAVAILABLE") {
+            // A crash breaks connections shortly before the exit is noticed.
+            let mut health = self.health.subscribe();
+            let exited = health.wait_for(|health| health.exits != exits);
+            if tokio::time::timeout(Duration::from_secs(1), exited)
+                .await
+                .is_ok()
+            {
+                stop = Some(Stop::Recovery);
+            }
+        }
         if let Some(stop) = stop {
             if let Stop::Failed(error) = &stop {
                 tracing::warn!(task_id = %task.task_id, attempt = task.attempt, %error, "Attempt failed");
             }
-            self.stop(&task, stop).await?;
+            self.settle(&task, stop).await;
+        }
+    }
+
+    /// Stop a task. Whatever goes wrong, it must not stay active without an owner.
+    async fn settle(&self, task: &Task, stop: Stop) {
+        let Err(error) = self.stop(task, stop).await else {
+            return;
+        };
+        tracing::warn!(task_id = %task.task_id, %error, "Task could not be stopped normally");
+        while let Err(error) = self.abandon(task).await {
+            tracing::warn!(task_id = %task.task_id, %error, "Interruption could not be recorded");
+            if self.stopping.is_cancelled() {
+                return;
+            }
+            sleep(Duration::from_secs(1)).await;
+        }
+    }
+
+    async fn abandon(&self, task: &Task) -> Result<()> {
+        let current = self.store.get(task.task_id).await?;
+        if current.state.active() && current.attempt == task.attempt {
+            self.store.change(&current, State::Interrupted).await?;
         }
         Ok(())
     }
