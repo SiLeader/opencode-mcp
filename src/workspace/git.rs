@@ -17,13 +17,13 @@ const SCAN_LIMIT: usize = 4 * 1024 * 1024;
 
 pub struct Worktree {
     pub path: PathBuf,
-    pub common: PathBuf,
     metadata_dir: PathBuf,
 }
 
 pub struct Snapshot {
     pub tree: String,
-    pub paths: Vec<String>,
+    /// Changed paths that were left out because they are not permitted.
+    pub dropped: Vec<String>,
 }
 
 fn git() -> Command {
@@ -53,11 +53,54 @@ fn git() -> Command {
     command
 }
 
-async fn run(mut cmd: Command, limit: usize) -> Result<Vec<u8>> {
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(25);
+
+async fn run(cmd: Command, limit: usize) -> Result<Vec<u8>> {
+    run_for(cmd, limit, COMMAND_TIMEOUT).await
+}
+
+/// The user's global ignore file. Other global Git settings stay disabled.
+pub async fn user_excludes() -> Option<PathBuf> {
+    let home = PathBuf::from(std::env::var_os("HOME")?);
+    let configured = Command::new("/usr/bin/git")
+        .args([
+            "config",
+            "--global",
+            "--type=path",
+            "--get",
+            "core.excludesFile",
+        ])
+        .current_dir("/")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .await
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .map(|path| PathBuf::from(path.trim_end_matches('\n')));
+    let path = configured.unwrap_or_else(|| {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|path| !path.is_empty())
+            .map_or_else(|| home.join(".config"), PathBuf::from)
+            .join("git/ignore")
+    });
+    path.is_file().then_some(path)
+}
+
+fn exclude(command: &mut Command, excludes: Option<&Path>) {
+    if let Some(path) = excludes {
+        let mut setting = std::ffi::OsString::from("core.excludesFile=");
+        setting.push(path);
+        command.arg("-c").arg(setting);
+    }
+}
+
+async fn run_for(mut cmd: Command, limit: usize, duration: Duration) -> Result<Vec<u8>> {
     let failure = || Error::new("INTERNAL_ERROR", "Git operation failed");
     let mut child = cmd.spawn().map_err(|_| failure())?;
     let stdout = child.stdout.take().ok_or_else(failure)?;
-    let (code, bytes) = timeout(Duration::from_secs(25), async {
+    let (code, bytes) = timeout(duration, async {
         let mut bytes = Vec::new();
         stdout
             .take(u64::try_from(limit + 1).unwrap_or(u64::MAX))
@@ -128,7 +171,12 @@ async fn check_config(root: &Path) -> Result<()> {
     Ok(())
 }
 
-pub async fn baseline(root: &Path, revision: &str) -> Result<String> {
+/// Resolve a commit and report whether the source has uncommitted changes.
+pub async fn baseline(
+    root: &Path,
+    revision: &str,
+    excludes: Option<&Path>,
+) -> Result<(String, bool)> {
     if revision != "HEAD" && !is_full_sha(revision) {
         return Err(Error::invalid("Baseline must be HEAD or a full commit SHA"));
     }
@@ -141,6 +189,7 @@ pub async fn baseline(root: &Path, revision: &str) -> Result<String> {
     }
     check_config(root).await?;
     let mut command = at(root);
+    exclude(&mut command, excludes);
     command.args([
         "status",
         "--porcelain=v1",
@@ -148,9 +197,7 @@ pub async fn baseline(root: &Path, revision: &str) -> Result<String> {
         "--untracked-files=all",
         "--ignore-submodules=none",
     ]);
-    if !run(command, SCAN_LIMIT).await?.is_empty() {
-        return Err(Error::invalid("Project worktree must be clean"));
-    }
+    let dirty = !run(command, SCAN_LIMIT).await?.is_empty();
     let mut command = at(root);
     command.args([
         "rev-parse",
@@ -166,7 +213,7 @@ pub async fn baseline(root: &Path, revision: &str) -> Result<String> {
     if !is_full_sha(sha) {
         return Err(Error::internal());
     }
-    Ok(sha.to_owned())
+    Ok((sha.to_owned(), dirty))
 }
 
 pub async fn open(
@@ -188,13 +235,9 @@ pub async fn open(
             .args(["worktree", "add", "--detach"])
             .arg(&path)
             .arg(commit);
-        run(command, 8192).await?;
+        run_for(command, 8192, Duration::from_secs(120)).await?;
     }
-    let result = Worktree {
-        path,
-        common,
-        metadata_dir,
-    };
+    let result = Worktree { path, metadata_dir };
     result.check_registration().await?;
     Ok(result)
 }
@@ -242,7 +285,14 @@ impl Worktree {
             use std::fs;
             let error = |_| Error::internal();
             fs::create_dir_all(&quarantine).map_err(error)?;
-            let rejected = quarantine.join(uuid::Uuid::new_v4().to_string());
+            let rejected = quarantine.join(format!(
+                "{}.{}",
+                current
+                    .file_name()
+                    .ok_or_else(Error::internal)?
+                    .to_string_lossy(),
+                uuid::Uuid::new_v4()
+            ));
             let parent = current.parent().ok_or_else(Error::internal)?;
             fs::rename(&current, &rejected).map_err(error)?;
             if fs::rename(&replacement, &current).is_err() {
@@ -302,84 +352,79 @@ impl Worktree {
         command
     }
 
-    async fn inspect_changes(&self, base: &str, scope: &Scope, mode: Mode) -> Result<Vec<String>> {
-        let mut commands = [self.command(), self.command()];
-        commands[0].args([
-            "diff",
-            "--name-only",
-            "--no-renames",
-            "--no-ext-diff",
-            "--no-textconv",
-            "-z",
-            base,
-            "--",
-        ]);
-        commands[1].args(["ls-files", "--others", "-z"]);
-        let mut changes = std::collections::BTreeSet::new();
-        for command in commands {
-            for raw in run(command, SCAN_LIMIT)
-                .await?
-                .split(|byte| *byte == 0)
-                .filter(|raw| !raw.is_empty())
-            {
-                let path = std::str::from_utf8(raw)
-                    .map_err(|_| Error::new("SCOPE_VIOLATION", "Non-UTF-8 change path"))?;
-                validate_path(path)
-                    .map_err(|_| Error::new("SCOPE_VIOLATION", "Unsafe change path"))?;
-                if mode == Mode::ReadOnly {
-                    return Err(Error::new(
-                        "SCOPE_VIOLATION",
-                        "Read-only worktree was modified",
-                    ));
-                }
-                scope.check(path)?;
-                let mut absolute = self.path.clone();
-                for element in Path::new(path).components() {
-                    absolute.push(element);
-                    match tokio::fs::symlink_metadata(&absolute).await {
-                        Ok(metadata) if metadata.is_file() || metadata.is_dir() => {}
-                        Ok(_) => {
-                            return Err(Error::new(
-                                "SCOPE_VIOLATION",
-                                "Special files and links are not permitted",
-                            ));
-                        }
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
-                        Err(_) => return Err(Error::internal()),
-                    }
-                }
-                changes.insert(path.to_owned());
-            }
-        }
-        let mut staged = self.command();
-        staged.args([
-            "diff",
-            "--cached",
-            "--name-only",
-            "--no-ext-diff",
-            "--no-textconv",
-            "-z",
-            base,
-            "--",
-        ]);
-        if !run(staged, SCAN_LIMIT).await?.is_empty() {
-            return Err(Error::new(
-                "SCOPE_VIOLATION",
-                "Unexpected staged or Git metadata changes",
-            ));
-        }
-        Ok(changes.into_iter().collect())
+    fn name_diff(&self, revisions: &[&str]) -> Command {
+        let mut command = self.command();
+        command
+            .args([
+                "diff",
+                "--name-only",
+                "--no-renames",
+                "--no-ext-diff",
+                "--no-textconv",
+                "-z",
+            ])
+            .args(revisions)
+            .arg("--");
+        command
     }
 
+    /// Snapshot only the permitted changes.
+    /// Ignored files such as build output are not changes here.
     pub async fn snapshot(
         &self,
         base: &str,
         scope: &Scope,
         mode: Mode,
+        excludes: Option<&Path>,
         private_dir: &Path,
     ) -> Result<Snapshot> {
         self.check_registration().await?;
-        let paths = self.inspect_changes(base, scope, mode).await?;
+        let mut untracked = self.command();
+        exclude(&mut untracked, excludes);
+        untracked.args(["ls-files", "--others", "--exclude-standard", "-z"]);
+        let mut paths = std::collections::BTreeSet::new();
+        let mut dropped = std::collections::BTreeSet::new();
+        for command in [self.name_diff(&[base]), untracked] {
+            for raw in run(command, SCAN_LIMIT)
+                .await?
+                .split(|byte| *byte == 0)
+                .filter(|raw| !raw.is_empty())
+            {
+                let path = String::from_utf8_lossy(raw).into_owned();
+                if mode == Mode::Edit
+                    && path.as_bytes() == raw
+                    && scope.check(&path).is_ok()
+                    && self.is_regular(&path).await?
+                {
+                    paths.insert(path);
+                } else {
+                    dropped.insert(path);
+                }
+            }
+        }
+        let paths: Vec<_> = paths.into_iter().collect();
+        Ok(Snapshot {
+            tree: self.write_tree(base, &paths, private_dir).await?,
+            dropped: dropped.into_iter().collect(),
+        })
+    }
+
+    /// Whether a changed path is absent or reached only through directories and regular files.
+    async fn is_regular(&self, path: &str) -> Result<bool> {
+        let mut absolute = self.path.clone();
+        for element in Path::new(path).components() {
+            absolute.push(element);
+            match tokio::fs::symlink_metadata(&absolute).await {
+                Ok(metadata) if metadata.is_file() || metadata.is_dir() => {}
+                Ok(_) => return Ok(false),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                Err(_) => return Err(Error::internal()),
+            }
+        }
+        Ok(true)
+    }
+
+    async fn write_tree(&self, base: &str, paths: &[String], private_dir: &Path) -> Result<String> {
         let scratch = tempfile::tempdir_in(private_dir).map_err(|_| Error::internal())?;
         let index = scratch.path().join("index");
         let mut load_index = self.command();
@@ -404,21 +449,12 @@ impl Worktree {
         if !is_full_sha(tree) {
             return Err(Error::internal());
         }
-        Ok(Snapshot {
-            tree: tree.to_owned(),
-            paths,
-        })
+        Ok(tree.to_owned())
     }
 
-    pub async fn diff(
-        &self,
-        from: &str,
-        to: &str,
-        path: Option<&str>,
-        limit: usize,
-    ) -> Result<Vec<u8>> {
+    pub async fn diff(&self, from: &str, to: &str, limit: usize) -> Result<Vec<u8>> {
         let mut cmd = self.command();
-        cmd.env("GIT_LITERAL_PATHSPECS", "1").args([
+        cmd.args([
             "diff",
             "--no-renames",
             "--no-ext-diff",
@@ -431,9 +467,6 @@ impl Worktree {
             to,
             "--",
         ]);
-        if let Some(path) = path {
-            cmd.arg(path);
-        }
         let bytes = run(cmd, limit).await?;
         let text = std::str::from_utf8(&bytes)
             .map_err(|_| Error::new("SCOPE_VIOLATION", "Binary changes are not permitted"))?;
@@ -458,19 +491,7 @@ impl Worktree {
     }
 
     pub async fn names(&self, from: &str, to: &str) -> Result<Vec<String>> {
-        let mut command = self.command();
-        command.args([
-            "diff",
-            "--name-only",
-            "--no-renames",
-            "--no-ext-diff",
-            "--no-textconv",
-            "-z",
-            from,
-            to,
-            "--",
-        ]);
-        let output = run(command, SCAN_LIMIT).await?;
+        let output = run(self.name_diff(&[from, to]), SCAN_LIMIT).await?;
         output
             .split(|byte| *byte == 0)
             .filter(|path| !path.is_empty())
@@ -510,6 +531,29 @@ pub async fn cleanup(root: &Path, directory: &Path, task: Uuid) -> Result<()> {
     remove
         .args(["worktree", "remove", "--force", "--"])
         .arg(path);
-    run(remove, 8192).await?;
+    run_for(remove, 8192, Duration::from_secs(50)).await?;
     Ok(())
+}
+
+/// Delete files set aside while restoring this task's worktree.
+pub async fn discard_quarantine(private_dir: &Path, task: Uuid) -> Result<()> {
+    let quarantine = private_dir.join("quarantine");
+    tokio::task::spawn_blocking(move || {
+        let entries = match std::fs::read_dir(quarantine) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let prefix = format!("{task}.");
+        for entry in entries {
+            let entry = entry?;
+            if entry.file_name().to_string_lossy().starts_with(&prefix) {
+                std::fs::remove_dir_all(entry.path())?;
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| Error::internal())?
+    .map_err(|_| Error::internal())
 }

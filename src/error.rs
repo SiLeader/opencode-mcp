@@ -1,5 +1,4 @@
 use serde::Serialize;
-use uuid::Uuid;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -9,8 +8,6 @@ pub struct Error {
     pub code: &'static str,
     pub message: &'static str,
     pub retryable: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub task_id: Option<Uuid>,
 }
 
 impl Error {
@@ -19,7 +16,6 @@ impl Error {
             code,
             message,
             retryable: false,
-            task_id: None,
         }
     }
 

@@ -3,16 +3,31 @@ use std::time::Duration;
 use reqwest::{Method, RequestBuilder, StatusCode, Url};
 use secrecy::{ExposeSecret, SecretString};
 use serde::de::DeserializeOwned;
-use tokio::time::sleep;
+use tokio::time::{Instant, sleep};
 use uuid::Uuid;
 
 use super::dto::*;
-use crate::{
-    config::OPENCODE_VERSION,
-    error::{Error, Result},
-};
+use crate::error::{Error, Result};
 
-const MAX_RESPONSE: usize = 2 * 1024 * 1024;
+const MAX_RESPONSE: usize = 16 * 1024 * 1024;
+const HISTORY_PAGE: &str = "20";
+const MAX_HISTORY_PAGES: usize = 500;
+/// Operations used by this client; a newer OpenCode release must still provide them.
+const REQUIRED_OPERATIONS: [(&str, &str); 12] = [
+    ("/api/location", "get"),
+    ("/api/model", "get"),
+    ("/api/session", "post"),
+    ("/api/session/{sessionID}", "get"),
+    ("/api/session/{sessionID}/prompt", "post"),
+    ("/api/session/{sessionID}/inbox", "get"),
+    ("/api/session/{sessionID}/message", "get"),
+    ("/api/session/{sessionID}/message/{messageID}", "get"),
+    ("/api/session/{sessionID}/interrupt", "post"),
+    ("/api/session/{sessionID}/permission", "get"),
+    ("/api/session/{sessionID}/form", "get"),
+    ("/api/experimental/session/{sessionID}/wait", "post"),
+];
+const MODEL_LOADING: Duration = Duration::from_secs(10);
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, PartialEq, Eq)]
@@ -143,19 +158,13 @@ impl Client {
         unreachable!()
     }
 
-    pub async fn check_version(&self) -> Result<()> {
+    pub async fn version(&self) -> Result<String> {
         let info: ServerInfo = self.get(&["info"], &[]).await?;
-        if info.version != OPENCODE_VERSION {
-            return Err(Error::new(
-                "API_INCOMPATIBLE",
-                "OpenCode must be version 2.5.0",
-            ));
-        }
-        Ok(())
+        Ok(info.version)
     }
 
-    pub async fn check_contract(&self) -> Result<()> {
-        self.check_version().await?;
+    /// Accepts any OpenCode release that still provides the V2 operations used here.
+    pub async fn check_operations(&self) -> Result<()> {
         let endpoint = self
             .base
             .join("/openapi.json")
@@ -166,13 +175,13 @@ impl Client {
             .timeout(RESPONSE_TIMEOUT)
             .basic_auth("opencode", Some(self.password.expose_secret()));
         let live: serde_json::Value = Self::json(request).await?;
-        let pinned: serde_json::Value =
-            serde_json::from_str(include_str!("../../schemas/opencode-v2.json"))
-                .map_err(|_| Error::internal())?;
-        if live != pinned {
+        if REQUIRED_OPERATIONS
+            .iter()
+            .any(|(path, method)| live["paths"][path][method].is_null())
+        {
             return Err(Error::new(
                 "API_INCOMPATIBLE",
-                "OpenCode schema differs from the pinned contract",
+                "This OpenCode release lacks a required V2 API operation",
             ));
         }
         Ok(())
@@ -192,18 +201,25 @@ impl Client {
     }
 
     pub async fn check_model(&self, directory: &str, model: &ModelRef) -> Result<()> {
-        let available: Envelope<Vec<ModelInfo>> = self
-            .get(&["model"], &[("location[directory]", directory)])
-            .await?;
-        if !available.data.iter().any(|item| {
-            item.enabled && item.provider_id == model.provider_id && item.id == model.id
-        }) {
-            return Err(Error::new(
-                "MODEL_UNAVAILABLE",
-                "Selected local model is unavailable",
-            ));
+        // A location's models load in the background after its first request.
+        let deadline = Instant::now() + MODEL_LOADING;
+        loop {
+            let available: Envelope<Vec<ModelInfo>> = self
+                .get(&["model"], &[("location[directory]", directory)])
+                .await?;
+            if available.data.iter().any(|item| {
+                item.enabled && item.provider_id == model.provider_id && item.id == model.id
+            }) {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(Error::new(
+                    "MODEL_UNAVAILABLE",
+                    "Selected model is unavailable in OpenCode",
+                ));
+            }
+            sleep(Duration::from_millis(200)).await;
         }
-        Ok(())
     }
 
     async fn session(&self, id: &str) -> Result<Session> {
@@ -302,26 +318,6 @@ impl Client {
         Ok(has_forms)
     }
 
-    pub async fn resume(&self, spec: &SessionSpec, id: &str) -> Result<Submission> {
-        Self::verify_session(spec, &self.session(&spec.id).await?)?;
-        let delivered: Envelope<Message> =
-            self.get(&["session", &spec.id, "message", id], &[]).await?;
-        if delivered.data.id != id
-            || !matches!(delivered.data.kind, MessageKind::User)
-            || delivered.data.time.is_none()
-        {
-            return Err(Error::new(
-                "API_INCOMPATIBLE",
-                "OpenCode delivery could not be matched",
-            ));
-        }
-        // Wait also correlates the terminal outcome to this delivery and a child assistant.
-        Ok(Submission {
-            id: id.to_owned(),
-            previous_idle: None,
-        })
-    }
-
     pub async fn wait(&self, spec: &SessionSpec, submission: &Submission) -> Result<Completion> {
         let mut forms = false;
         loop {
@@ -361,14 +357,9 @@ impl Client {
                         sleep(Duration::from_millis(200)).await;
                         continue;
                     };
-                    let history: Envelope<Vec<Message>> = self
-                        .get(
-                            &["session", &spec.id, "message"],
-                            &[("order", "desc"), ("limit", "100")],
-                        )
-                        .await?;
+                    let history = self.history(&spec.id, &submission.id).await?;
                     if let Some(outcome) =
-                        Self::complete(spec, &submission.id, &history.data, outcome, forms)?
+                        Self::complete(spec, &submission.id, &history, outcome, forms)?
                     {
                         return Ok(outcome);
                     }
@@ -378,6 +369,29 @@ impl Client {
             }
             sleep(Duration::from_millis(200)).await;
         }
+    }
+
+    /// Reads messages, newest first, back to the submitted prompt.
+    async fn history(&self, session: &str, message: &str) -> Result<Vec<Message>> {
+        let segments = ["session", session, "message"];
+        let mut page: MessagePage = self
+            .get(&segments, &[("order", "desc"), ("limit", HISTORY_PAGE)])
+            .await?;
+        let mut history = Vec::new();
+        for _ in 0..MAX_HISTORY_PAGES {
+            let found = page.data.iter().any(|item| item.id == message);
+            history.append(&mut page.data);
+            let Some(next) = page.cursor.next.filter(|_| !found) else {
+                return Ok(history);
+            };
+            page = self
+                .get(&segments, &[("cursor", &next), ("limit", HISTORY_PAGE)])
+                .await?;
+        }
+        Err(Error::new(
+            "API_INCOMPATIBLE",
+            "OpenCode message history did not reach the submitted prompt",
+        ))
     }
 
     fn new_outcome(status: &Session, submission: &Submission, created: f64) -> Option<Outcome> {
@@ -485,7 +499,12 @@ impl Client {
 
 impl Client {
     pub async fn models(&self) -> Result<Vec<ModelRef>> {
-        let response: Envelope<Vec<ModelInfo>> = self.get(&["model"], &[]).await?;
+        let deadline = Instant::now() + MODEL_LOADING;
+        let mut response: Envelope<Vec<ModelInfo>> = self.get(&["model"], &[]).await?;
+        while response.data.is_empty() && Instant::now() < deadline {
+            sleep(Duration::from_millis(200)).await;
+            response = self.get(&["model"], &[]).await?;
+        }
         Ok(response
             .data
             .into_iter()

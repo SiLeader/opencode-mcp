@@ -31,7 +31,7 @@ impl Comparison {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
 pub struct Change {
     pub path: String,
     pub kind: &'static str,
@@ -175,6 +175,10 @@ impl Artifacts {
 
     fn dir(&self, id: Uuid, attempt: u32) -> PathBuf {
         self.data.join(id.to_string()).join(attempt.to_string())
+    }
+
+    pub fn patch_path(&self, id: Uuid, attempt: u32) -> PathBuf {
+        self.dir(id, attempt).join("baseline.patch")
     }
 
     pub async fn saved_snapshots(&self) -> Result<Vec<(Uuid, u32)>> {

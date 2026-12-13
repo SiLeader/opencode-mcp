@@ -3,7 +3,6 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -12,358 +11,226 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
-use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
-#[derive(Default)]
-struct MockState {
-    session: Option<Value>,
-    submissions: Vec<String>,
-    hold_completion: bool,
-}
+type Client = RunningService<RoleClient, ()>;
 
-#[derive(Clone, Default)]
-struct OpenCode(Arc<Mutex<MockState>>);
-
-impl Respond for OpenCode {
-    fn respond(&self, request: &Request) -> ResponseTemplate {
-        let mut state = self.0.lock().unwrap();
-        let path = request.url.path();
-        let parts = path
-            .split('/')
-            .filter(|part| !part.is_empty())
-            .collect::<Vec<_>>();
-        let method = request.method.as_str();
-        let ok = |body: Value| ResponseTemplate::new(200).set_body_json(body);
-        let body = || request.body_json::<Value>().unwrap();
-        match (method, parts.as_slice()) {
-            ("GET", ["openapi.json"]) => ResponseTemplate::new(200).set_body_raw(
-                include_str!("../schemas/opencode-v2.json"),
-                "application/json",
-            ),
-            ("GET", ["api", "info"]) => ok(json!({"version": "2.5.0"})),
-            ("GET", ["api", "location"]) => {
-                let directory = request
-                    .url
-                    .query_pairs()
-                    .find(|(name, _)| name == "location[directory]")
-                    .unwrap()
-                    .1;
-                ok(json!({"directory": directory}))
-            }
-            ("GET", ["api", "model"]) => {
-                ok(json!({"data": [{"providerID": "local", "id": "coder", "enabled": true}]}))
-            }
-            ("POST", ["api", "session"]) => {
-                assert!(state.session.is_none());
-                let mut session = body();
-                session["outcome"] = json!("succeeded");
-                state.session = Some(session.clone());
-                ok(json!({"data": session}))
-            }
-            ("GET", ["api", "session", id]) => {
-                let mut session = state.session.clone().unwrap();
-                assert_eq!(session["id"], *id);
-                if !state.submissions.is_empty() {
-                    session["time"] = json!({"idle": 2 * state.submissions.len()});
-                }
-                ok(json!({"data": session}))
-            }
-            ("POST", ["api", "session", id, "prompt"]) => {
-                let session = state.session.as_ref().unwrap();
-                assert_eq!(session["id"], *id);
-                let worktree = PathBuf::from(session["location"]["directory"].as_str().unwrap());
-                let text = if state.submissions.is_empty() {
-                    "first\n"
-                } else {
-                    "corrected\n"
-                };
-                fs::write(worktree.join("new-file.txt"), text).unwrap();
-                let prompt = body();
-                let id = prompt["id"].as_str().unwrap().to_owned();
-                assert!(prompt.get("model").is_none());
-                state.submissions.push(id.clone());
-                ok(json!({"data": {"id": id}}))
-            }
-            ("GET", ["api", "session", _, "permission" | "form"]) => ok(json!({"data": []})),
-            ("POST", ["api", "experimental", "session", _, "wait"]) => {
-                if state.hold_completion {
-                    ResponseTemplate::new(204).set_delay(Duration::from_secs(3))
-                } else {
-                    ResponseTemplate::new(204)
-                }
-            }
-            ("GET", ["api", "session", _, "message", id]) => {
-                let position = state
-                    .submissions
-                    .iter()
-                    .position(|prompt| prompt == id)
-                    .unwrap();
-                ok(
-                    json!({"data": {"id": id, "type": "user", "time": {"created": 2 * position + 1}}}),
-                )
-            }
-            ("GET", ["api", "session", id, "message"]) => {
-                let session = state.session.as_ref().unwrap();
-                assert_eq!(session["id"], *id);
-                let mut data = Vec::new();
-                for (index, prompt) in state.submissions.iter().enumerate().rev() {
-                    data.push(json!({"id": format!("msg_answer{index}"), "type": "assistant",
-                        "model": session["model"], "agent": session["agent"], "content": [{"type": "text", "text": "self-report says tests passed"}]}));
-                    data.push(json!({"id": prompt, "type": "user"}));
-                }
-                ok(json!({"data": data, "cursor": {}}))
-            }
-            ("POST", ["api", "session", _, "interrupt"]) => ok(json!({"interrupted": false})),
-            _ => ResponseTemplate::new(404),
-        }
-    }
+struct Fixture {
+    _temp: TempDir,
+    root: PathBuf,
+    project: PathBuf,
 }
 
 fn git(path: &Path, args: &[&str]) {
     let output = Command::new("/usr/bin/git")
         .arg("-C")
         .arg(path)
+        .args(["-c", "user.name=Fixture"])
+        .args(["-c", "user.email=fixture@example.invalid"])
         .args(args)
         .output()
         .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert!(output.status.success(), "{output:?}");
 }
 
-fn write_config(root: &Path, repository: &Path, url: &str) -> PathBuf {
-    let adapter = root.join("mock-sandbox");
-    let socket_path = root.join("calls");
-    let script = format!(
-        r#"#!/usr/bin/python3
-import json, pathlib, sys
-action = sys.argv[1]
-payload = json.load(sys.stdin)
-if action == "probe":
-    answer = {{"protocol": 1, "resume": True}}
-elif action in ("assign", "resume"):
-    answer = {{**payload, "worktree_read_only": False,
-        "git_common_read_only": True, "workspace_only": True,
-        "network_local_only": True, "worker_credentials_isolated": True,
-        "project_config_disabled": True}}
-elif action == "verify":
-    state = pathlib.Path({state:?})
-    first = not state.exists()
-    state.touch()
-    answer = {{"status": "failed" if first else "passed", "exit_code": 1 if first else 0, "duration_ms": 1}}
-elif action == "quiesce":
-    answer = {{"quiescent": True}}
-else:
-    raise ValueError(action)
-print(json.dumps(answer))
-"#,
-        state = socket_path.display().to_string()
-    );
-    fs::write(&adapter, script).unwrap();
-    fs::set_permissions(&adapter, fs::Permissions::from_mode(0o700)).unwrap();
-    let contents = format!(
-        r#"
-[server]
-data_dir = {data:?}
+impl Fixture {
+    fn new() -> Self {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let project = root.join("project");
+        for directory in ["project", "state", "home/.config/git"] {
+            fs::create_dir_all(root.join(directory)).unwrap();
+        }
+        fs::write(root.join("home/.config/git/ignore"), "personal.txt\n").unwrap();
+        fs::write(project.join("answer.txt"), "0\n").unwrap();
+        fs::write(project.join(".gitignore"), "build/\n").unwrap();
+        fs::write(
+            project.join("check.sh"),
+            "touch created-by-check\nif [ -e stray.txt ]; then echo STRAY; exit 1; fi\n\
+             echo \"got $(cat answer.txt)\" >&2\ngrep -q 42 answer.txt\n",
+        )
+        .unwrap();
+        git(&project, &["init", "-q", "--template="]);
+        git(&project, &["add", "."]);
+        git(&project, &["commit", "-qm", "Base"]);
+
+        let opencode = root.join("opencode");
+        fs::write(&opencode, include_str!("fixtures/fake-opencode.py")).unwrap();
+        fs::set_permissions(&opencode, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(
+            root.join("config.toml"),
+            format!(
+                r#"
 [opencode]
-base_url = {url:?}
-api_generation = "v2"
-expected_version = "2.5.0"
-agent = "worker"
-credential_env = "MCP_TEST_OPENCODE"
-[isolation]
-mode = "managed_sandbox"
-adapter = {adapter:?}
+binary = {opencode:?}
 [models.coder]
-provider_id = "local"
-model_id = "coder"
+provider_id = "any"
+model_id = "org/coder"
 [projects.sample]
-root = {repository:?}
-default_model = "coder"
-verification_profile = "default"
-[verification_profiles.default]
-steps = [{{ name = "cargo-test", program = "cargo", args = ["test"], timeout_secs = 5, required = true }}]
-"#,
-        data = root.join("data").display().to_string(),
-        adapter = adapter.display().to_string(),
-        repository = repository.display().to_string(),
-    );
-    let file = root.join("config.toml");
-    fs::write(&file, contents).unwrap();
-    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
-    file
+root = {project:?}
+verification_profile = "check"
+[verification_profiles.check]
+steps = [{{ name = "check", program = "sh", args = ["check.sh"], timeout_secs = 5, required = true }}]
+"#
+            ),
+        )
+        .unwrap();
+        Self {
+            _temp: temp,
+            root,
+            project,
+        }
+    }
+
+    async fn connect(&self) -> (tokio::process::Child, Client) {
+        let mut server = tokio::process::Command::new(env!("CARGO_BIN_EXE_local-agent-mcp"))
+            .arg("--config")
+            .arg(self.root.join("config.toml"))
+            .env_remove("XDG_STATE_HOME")
+            .env_remove("XDG_CONFIG_HOME")
+            .env("HOME", self.root.join("home"))
+            .env("FAKE_OPENCODE_STATE", self.root.join("state"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let client =
+            ().serve((server.stdout.take().unwrap(), server.stdin.take().unwrap()))
+                .await
+                .unwrap();
+        (server, client)
+    }
+
+    fn state(&self, name: &str) -> String {
+        fs::read_to_string(self.root.join("state").join(name)).unwrap()
+    }
+
+    async fn opencode_stops(&self) {
+        let pids = self.state("pids");
+        timeout(Duration::from_secs(8), async {
+            for pid in pids.lines() {
+                while Command::new("/bin/kill")
+                    .args(["-0", pid])
+                    .stderr(Stdio::null())
+                    .status()
+                    .unwrap()
+                    .success()
+                {
+                    sleep(Duration::from_millis(50)).await;
+                }
+            }
+        })
+        .await
+        .expect("OpenCode must not outlive the server");
+    }
 }
 
-async fn call(client: &RunningService<RoleClient, ()>, tool: &'static str, args: Value) -> Value {
+async fn call(client: &Client, tool: &'static str, args: Value) -> Value {
     let response = client
         .call_tool(
             CallToolRequestParams::new(tool).with_arguments(args.as_object().unwrap().clone()),
         )
         .await
         .unwrap();
-    assert_ne!(
-        response.is_error,
-        Some(true),
-        "{:?}",
-        response.structured_content
-    );
-    response.structured_content.unwrap()
+    assert!(!response.content.is_empty());
+    let value = response.structured_content.unwrap();
+    assert_ne!(response.is_error, Some(true), "{value}");
+    value
 }
 
-async fn outcome(client: &RunningService<RoleClient, ()>, id: &Value) -> Value {
-    timeout(Duration::from_secs(8), async {
+fn request(instruction: &str, files: Value) -> Value {
+    let mut request = json!({"request_id": Uuid::new_v4(), "project_id": "sample", "title": "Answer",
+        "instruction": instruction, "acceptance_criteria": ["answer.txt contains 42"]});
+    if !files.is_null() {
+        request["allowed_files"] = files;
+    }
+    request
+}
+
+async fn delegate(client: &Client, instruction: &str, files: Value) -> Value {
+    call(client, "local_delegate_task", request(instruction, files)).await
+}
+
+async fn wait_for(client: &Client, id: &Value, state: &str) {
+    timeout(Duration::from_secs(10), async {
         loop {
             let status = call(client, "local_get_task_status", json!({"task_id": id})).await;
-            if matches!(
-                status["state"].as_str(),
-                Some(
-                    "ready_for_review" | "needs_revision" | "failed" | "interrupted" | "cancelled"
-                )
-            ) {
-                return call(client, "local_get_task_result", json!({"task_id": id})).await;
+            if status["state"] == state {
+                return;
             }
+            assert!(
+                !["failed", "timed_out", "interrupted"]
+                    .contains(&status["state"].as_str().unwrap()),
+                "{status}"
+            );
             sleep(Duration::from_millis(50)).await;
         }
     })
     .await
-    .expect("task should finish")
+    .unwrap_or_else(|_| panic!("task should become {state}"));
 }
 
-async fn connect(config: &Path) -> (tokio::process::Child, RunningService<RoleClient, ()>) {
-    let mut server = tokio::process::Command::new(env!("CARGO_BIN_EXE_local-agent-mcp"))
-        .args(["--config"])
-        .arg(config)
-        .env("MCP_TEST_OPENCODE", "fixture")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let client =
-        ().serve((server.stdout.take().unwrap(), server.stdin.take().unwrap()))
-            .await
-            .unwrap();
-    (server, client)
+async fn result(client: &Client, id: &Value) -> Value {
+    call(client, "local_get_task_result", json!({"task_id": id})).await
 }
 
 #[tokio::test]
-async fn stdio_delegation_revision_and_immutable_patches() {
-    let dir = TempDir::new().unwrap();
-    let root = dir.path().canonicalize().unwrap();
-    let repository = root.join("project");
-    fs::create_dir(&repository).unwrap();
-    fs::write(repository.join("main.txt"), "baseline\n").unwrap();
-    git(&repository, &["init", "-q", "--template="]);
-    git(&repository, &["add", "."]);
-    git(
-        &repository,
-        &[
-            "-c",
-            "user.name=Fixture",
-            "-c",
-            "user.email=fixture@example.invalid",
-            "commit",
-            "-qm",
-            "Baseline",
-        ],
+async fn failed_checks_reach_both_agents_and_only_permitted_changes_are_returned() {
+    let fixture = Fixture::new();
+    let (mut server, client) = fixture.connect().await;
+    let data = fixture
+        .root
+        .join("home/.local/state/local-agent-mcp/instance-0");
+
+    fs::write(fixture.project.join("personal.txt"), "globally ignored\n").unwrap();
+    assert_eq!(client.list_all_tools().await.unwrap().len(), 11);
+    let request = request("stray", json!(["answer.txt"]));
+    let task = call(&client, "local_delegate_task", request.clone()).await;
+    assert!(task.get("warning").is_none(), "{task}");
+    let id = &task["task_id"];
+    let repeated = call(&client, "local_delegate_task", request).await;
+    assert_eq!(repeated["task_id"], *id);
+    wait_for(&client, id, "needs_revision").await;
+
+    let first = result(&client, id).await;
+    assert_eq!(first["changed_files"].as_array().unwrap().len(), 1);
+    assert_eq!(first["removed_out_of_scope"], json!(["stray.txt"]));
+    assert_eq!(first["verification"][0]["exit_code"], 1);
+    // The check ran without the stray file, on exactly what the patch contains.
+    assert_eq!(first["failed_check_output"][0]["stderr_tail"], "got 41\n");
+    assert_eq!(first["failed_check_output"][0]["stdout_tail"], "");
+    let first_diff = json!({"task_id": id, "attempt": 1});
+    let diff = call(&client, "local_get_task_diff", first_diff.clone()).await;
+    assert!(diff["diff"].as_str().unwrap().contains("-0\n+41"));
+    let permissions: Value = serde_json::from_str(&fixture.state("permissions")).unwrap();
+    assert!(
+        permissions
+            .as_array()
+            .unwrap()
+            .contains(&json!({"action": "edit", "resource": "answer.txt", "effect": "allow"}))
     );
 
-    let mock = MockServer::start().await;
-    let opencode = OpenCode::default();
-    Mock::given(|_: &Request| true)
-        .respond_with(opencode.clone())
-        .mount(&mock)
-        .await;
-    let config = write_config(&root, &repository, &mock.uri());
-
-    opencode.0.lock().unwrap().hold_completion = true;
-    let (mut server, client) = connect(&config).await;
-    let names = client
-        .list_all_tools()
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|tool| tool.name)
-        .collect::<Vec<_>>();
-    assert_eq!(names.len(), 11);
-
-    let request = json!({"request_id": Uuid::new_v4(), "project_id": "sample", "title": "Test",
-        "instruction": "Create a text file.", "allowed_files": ["new-file.txt"],
-        "acceptance_criteria": ["Create a new file"]});
-    let queued = call(&client, "local_delegate_task", request.clone()).await;
-    let id = &queued["task_id"];
-    assert_eq!(queued["state"], "queued");
-    assert_eq!(
-        call(&client, "local_delegate_task", request).await["task_id"],
-        *id
-    );
-
-    timeout(Duration::from_secs(5), async {
-        while opencode.0.lock().unwrap().submissions.is_empty() {
-            sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
-    assert_eq!(
-        call(&client, "local_get_task_status", json!({"task_id": id})).await["state"],
-        "running"
-    );
-    // SIGKILL preserves the remote session and skips the MCP shutdown reconciliation.
-    server.kill().await.unwrap();
-    drop(client);
-    opencode.0.lock().unwrap().hold_completion = false;
-    let (mut server, client) = connect(&config).await;
-
-    let first = outcome(&client, id).await;
-    assert_eq!(first["state_at_completion"], "needs_revision", "{first}");
-    assert_eq!(first["verification"][0]["status"], "failed");
-    assert_eq!(opencode.0.lock().unwrap().submissions.len(), 1);
-    let first_diff = call(
+    call(
         &client,
-        "local_get_task_diff",
-        json!({"task_id": id, "attempt": 1}),
+        "local_revise_task",
+        json!({"request_id": Uuid::new_v4(), "task_id": id, "expected_attempt": 1, "feedback": "Fix it"}),
     )
     .await;
-    assert!(first_diff["diff"].as_str().unwrap().contains("+first"));
-    assert!(!repository.join("new-file.txt").exists());
-
-    let revised = call(&client, "local_revise_task", json!({
-        "request_id": Uuid::new_v4(), "task_id": id, "expected_attempt": 1, "feedback": "Fix the test."
-    })).await;
-    assert_eq!(revised["attempt"], 2);
-    let second = outcome(&client, id).await;
+    wait_for(&client, id, "ready_for_review").await;
+    let prompts = fixture.state("prompts");
+    let prompt: Value = serde_json::from_str(prompts.lines().last().unwrap()).unwrap();
     assert_eq!(
-        second["state_at_completion"], "ready_for_review",
-        "{second}"
+        prompt["failed_checks_of_previous_attempt"][0]["stderr_excerpt"],
+        "got 41\n"
     );
+
     let previous = call(
         &client,
         "local_get_task_diff",
-        json!({
-            "task_id": id, "attempt": 2, "compare_to": "previous_attempt", "path": "new-file.txt"
-        }),
+        json!({"task_id": id, "attempt": 2, "compare_to": "previous_attempt", "path": "answer.txt"}),
     )
     .await;
-    assert!(
-        previous["diff"]
-            .as_str()
-            .unwrap()
-            .contains("-first\n+corrected")
-    );
-    assert_eq!(
-        call(
-            &client,
-            "local_get_task_diff",
-            json!({"task_id": id, "attempt": 1})
-        )
-        .await,
-        first_diff
-    );
-    assert_eq!(opencode.0.lock().unwrap().submissions.len(), 2);
-
+    assert!(previous["diff"].as_str().unwrap().contains("-41\n+42"));
     let projects = call(&client, "local_list_projects", json!({})).await;
     assert_eq!(projects["projects"][0]["project_id"], "sample");
     assert!(projects["projects"][0].get("root").is_none());
@@ -371,49 +238,136 @@ async fn stdio_delegation_revision_and_immutable_patches() {
     assert_eq!(models["models"][0]["availability"], "available");
     let listed = call(&client, "local_list_tasks", json!({"project_id": "sample"})).await;
     assert_eq!(listed["tasks"][0]["task_id"], *id);
+
+    let second = result(&client, id).await;
+    assert!(second.get("failed_check_output").is_none());
     assert_eq!(
-        call(
-            &client,
-            "local_finalize_task",
-            json!({
-                "task_id": id, "expected_attempt": 2, "decision": "accepted"
-            })
-        )
-        .await["state"],
-        "finalized"
+        fs::read_to_string(fixture.project.join("answer.txt")).unwrap(),
+        "0\n"
     );
+    git(
+        &fixture.project,
+        &["apply", second["patch_path"].as_str().unwrap()],
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.project.join("answer.txt")).unwrap(),
+        "42\n"
+    );
+
+    call(
+        &client,
+        "local_finalize_task",
+        json!({"task_id": id, "expected_attempt": 2, "decision": "accepted"}),
+    )
+    .await;
     for _ in 0..2 {
-        assert_eq!(
-            call(
-                &client,
-                "local_cleanup_task",
-                json!({"task_id": id, "confirm": true})
-            )
-            .await["cleaned"],
-            true
-        );
+        let cleanup = json!({"task_id": id, "confirm": true});
+        let cleaned = call(&client, "local_cleanup_task", cleanup).await;
+        assert_eq!(cleaned["cleaned"], true);
     }
-    assert_eq!(
-        call(
-            &client,
-            "local_get_task_diff",
-            json!({"task_id": id, "attempt": 1})
-        )
-        .await,
-        first_diff
-    );
-    assert!(
-        !root
-            .join("data/worktrees")
-            .join(id.as_str().unwrap())
-            .exists()
-    );
+    // Patches do not change, and outlive the worktree.
+    assert_eq!(call(&client, "local_get_task_diff", first_diff).await, diff);
+    for directory in ["worktrees", "quarantine"] {
+        assert_eq!(fs::read_dir(data.join(directory)).unwrap().count(), 0);
+    }
+
+    // Uncommitted changes, here the applied patch, do not block the next task.
+    let next = delegate(&client, "write", Value::Null).await;
+    assert!(next["warning"].is_string());
+    wait_for(&client, &next["task_id"], "needs_revision").await;
+
     client.cancel().await.unwrap();
+    assert!(server.wait().await.unwrap().success());
+    fixture.opencode_stops().await;
+}
+
+#[tokio::test]
+async fn sessions_run_side_by_side_and_cancelled_work_is_preserved() {
+    let fixture = Fixture::new();
+    let (mut first_server, first) = fixture.connect().await;
+    let (mut second_server, second) = fixture.connect().await;
+
+    let task = delegate(&first, "hang", Value::Null).await;
+    let id = &task["task_id"];
+    wait_for(&first, id, "running").await;
+    let other = delegate(&second, "write", Value::Null).await;
+    wait_for(&second, &other["task_id"], "needs_revision").await;
+    while fixture.state("prompts").lines().count() < 2 {
+        sleep(Duration::from_millis(20)).await;
+    }
+
+    call(&first, "local_cancel_task", json!({"task_id": id})).await;
+    wait_for(&first, id, "cancelled").await;
+    let cancelled = result(&first, id).await;
+    assert_eq!(cancelled["changed_files"][0]["path"], "answer.txt");
+    let diff = call(
+        &first,
+        "local_get_task_diff",
+        json!({"task_id": id, "attempt": 1}),
+    )
+    .await;
+    assert!(diff["diff"].as_str().unwrap().contains("+41"));
+    call(
+        &first,
+        "local_cleanup_task",
+        json!({"task_id": id, "confirm": true}),
+    )
+    .await;
+
+    // Even a killed server takes its OpenCode process with it.
+    first_server.kill().await.unwrap();
+    second_server.kill().await.unwrap();
+    fixture.opencode_stops().await;
+}
+
+#[tokio::test]
+async fn work_interrupted_by_a_crash_is_preserved_and_not_resubmitted() {
+    let fixture = Fixture::new();
+    let (mut server, client) = fixture.connect().await;
+    let task = delegate(&client, "hang", Value::Null).await;
+    let id = &task["task_id"];
+    wait_for(&client, id, "running").await;
+    while !fixture.root.join("state/prompts").exists() {
+        sleep(Duration::from_millis(20)).await;
+    }
+    server.kill().await.unwrap();
+    drop(client);
+    fixture.opencode_stops().await;
+
+    let (_server, client) = fixture.connect().await;
+    timeout(Duration::from_secs(10), async {
+        while call(&client, "local_get_task_status", json!({"task_id": id})).await["state"]
+            != "interrupted"
+        {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let interrupted = result(&client, id).await;
+    assert_eq!(interrupted["changed_files"][0]["path"], "answer.txt");
+    assert_eq!(fixture.state("prompts").lines().count(), 1);
+    let cleanup = json!({"task_id": id, "confirm": true});
+    call(&client, "local_cleanup_task", cleanup).await;
+}
+
+#[tokio::test]
+async fn server_exits_when_opencode_dies() {
+    let fixture = Fixture::new();
+    let (mut server, client) = fixture.connect().await;
+    let pid = fixture.state("pids");
     assert!(
-        timeout(Duration::from_secs(5), server.wait())
-            .await
-            .unwrap()
+        Command::new("/bin/kill")
+            .args(["-KILL", pid.trim()])
+            .status()
             .unwrap()
             .success()
     );
+    // The client keeps stdin open, as a real session does.
+    let status = timeout(Duration::from_secs(8), server.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!status.success());
+    drop(client);
 }

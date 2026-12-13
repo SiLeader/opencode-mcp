@@ -45,6 +45,18 @@ pub(super) struct Envelope<T> {
 }
 
 #[derive(Deserialize)]
+pub(super) struct MessagePage {
+    pub data: Vec<Message>,
+    #[serde(default)]
+    pub cursor: PageCursor,
+}
+
+#[derive(Default, Deserialize)]
+pub(super) struct PageCursor {
+    pub next: Option<String>,
+}
+
+#[derive(Deserialize)]
 pub(super) struct ServerInfo {
     pub version: String,
 }

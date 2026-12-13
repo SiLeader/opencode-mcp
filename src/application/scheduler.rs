@@ -5,12 +5,16 @@ use tokio::{task::JoinSet, time::sleep};
 use uuid::Uuid;
 
 use crate::{
-    artifact::{Comparison, Patch},
+    artifact::{Change, Comparison, Patch},
     domain::task::{Mode, State, Task},
     error::{Error, Result},
     opencode::{Completion, ModelRef, PermissionRule, SessionSpec},
-    persistence::Attempt,
-    workspace::{git, isolation::StepStatus, scope::Scope},
+    persistence::{Attempt, CompletedArtifact},
+    workspace::{
+        git,
+        scope::Scope,
+        verification::{StepStatus, verify},
+    },
 };
 
 use super::TaskService;
@@ -26,13 +30,13 @@ enum Stop {
 impl TaskService {
     pub async fn run(self: Arc<Self>) -> Result<()> {
         for task in self.store.interrupted().await? {
-            self.sandbox.quiesce(task.task_id).await?;
+            self.quiesce(&task).await?;
             self.store.confirm_interrupted_stop(&task).await?;
         }
         let mut jobs = JoinSet::new();
         for task in self.store.active().await? {
             let service = Arc::clone(&self);
-            jobs.spawn(async move { service.run_task(task, true).await });
+            jobs.spawn(async move { service.stop(&task, Stop::Recovery).await });
         }
         let mut failure = None;
         let mut maintenance = tokio::time::interval(Duration::from_secs(60));
@@ -56,7 +60,7 @@ impl TaskService {
             {
                 Ok(Some(task)) => {
                     let service = Arc::clone(&self);
-                    jobs.spawn(async move { service.run_task(task, false).await });
+                    jobs.spawn(async move { service.run_task(task).await });
                     continue;
                 }
                 Ok(None) => {}
@@ -116,10 +120,7 @@ impl TaskService {
                 })
     }
 
-    async fn run_task(&self, task: Task, recovering: bool) -> Result<()> {
-        if recovering && (!self.resume_supported || task.state != State::Running) {
-            return self.stop(&task, Stop::Recovery).await;
-        }
+    async fn run_task(&self, task: Task) -> Result<()> {
         let elapsed = jiff::Timestamp::now()
             .duration_since(self.store.attempt_started_at(&task).await?)
             .as_secs()
@@ -132,11 +133,12 @@ impl TaskService {
             cancelled = self.await_cancel(task.task_id) => {
                 Some(cancelled.err().map_or(Stop::Cancelled, Stop::Failed))
             },
-            result = self.execute(&task, recovering) => result.err().map(|error| {
-                if error.code == "RECOVERY_UNCERTAIN" { Stop::Recovery } else { Stop::Failed(error) }
-            }),
+            result = self.execute(&task) => result.err().map(Stop::Failed),
         };
         if let Some(stop) = stop {
+            if let Stop::Failed(error) = &stop {
+                tracing::warn!(task_id = %task.task_id, attempt = task.attempt, %error, "Attempt failed");
+            }
             self.stop(&task, stop).await?;
         }
         Ok(())
@@ -152,29 +154,19 @@ impl TaskService {
     }
 
     async fn stop(&self, task: &Task, stop: Stop) -> Result<()> {
-        let mut current = self.store.get(task.task_id).await?;
+        let current = self.store.get(task.task_id).await?;
         if !current.state.active() || current.attempt != task.attempt {
             return Ok(());
         }
         if current.state != State::Cancelling && !matches!(stop, Stop::Failed(_) | Stop::Recovery) {
-            current = self.store.cancel(task.task_id).await?;
+            self.store.cancel(task.task_id).await?;
         }
-        let session = async {
-            if matches!(current.state, State::Running | State::Cancelling) {
-                let _ = self.agent.interrupt(&task.session_id).await;
-            }
-        };
-        let (_, isolated) = tokio::join!(
-            tokio::time::timeout(Duration::from_secs(4), session),
-            self.sandbox.quiesce(task.task_id),
-        );
+        let stopped = self.quiesce(task).await;
         let current = self.store.get(task.task_id).await?;
-        if isolated.is_err() {
+        if stopped.is_err() {
             self.store.change(&current, State::Interrupted).await?;
-            return Err(Error::new(
-                "PERMISSION_DENIED",
-                "A previous execution could not be stopped",
-            ));
+            tracing::warn!(task_id = %task.task_id, "OpenCode did not confirm that the task stopped");
+            return Ok(());
         }
         let reason = match &stop {
             Stop::Failed(error) => error.code,
@@ -185,6 +177,22 @@ impl TaskService {
         let restored = current.state == State::Verifying
             && reason == "SCOPE_VIOLATION"
             && self.restore_rejected_attempt(&current).await.is_ok();
+        let (artifacts, changes) = if restored {
+            (Vec::new(), Vec::new())
+        } else {
+            self.preserve(&current).await.unwrap_or_else(|error| {
+                tracing::warn!(task_id = %task.task_id, %error, "Partial changes were not preserved");
+                (Vec::new(), Vec::new())
+            })
+        };
+        let diff = artifacts.first().map_or_else(
+            || json!({"available": false}),
+            |artifact| json!({"bytes": artifact.bytes, "sha256": artifact.sha256, "available": true}),
+        );
+        let failure = match &stop {
+            Stop::Failed(error) => json!({"code": error.code, "message": error.message}),
+            _ => Value::Null,
+        };
         let mut current = current;
         loop {
             let (state, reason) = match (&stop, current.state) {
@@ -198,11 +206,16 @@ impl TaskService {
             };
             let result = json!({
                 "task_id": current.task_id, "attempt": current.attempt, "state_at_completion": state,
-                "summary": "", "changed_files": [], "verification": [], "scope_check": if reason == "SCOPE_VIOLATION" { "failed" } else { "unavailable" },
-                "unresolved": [reason], "diff": {"available": false},
+                "summary": "", "changed_files": changes, "verification": [], "scope_check": if reason == "SCOPE_VIOLATION" { "failed" } else { "unavailable" },
+                "unresolved": [reason], "error": failure, "diff": diff,
                 "usage": {"local_input_tokens": null, "local_output_tokens": null}, "truncated": false,
             });
-            match self.store.finish(&current, state, &result, &[], &[]).await {
+            let result = cap_result(result, self.config.server.result_max_bytes)?;
+            match self
+                .store
+                .finish(&current, state, &result, &artifacts, &[])
+                .await
+            {
                 Err(error) if error.code == "CONFLICT" && current.state != State::Cancelling => {
                     let updated = self.store.get(current.task_id).await?;
                     if updated.attempt != current.attempt || updated.state != State::Cancelling {
@@ -213,6 +226,58 @@ impl TaskService {
                 result => return result,
             }
         }
+    }
+
+    /// Save what a stopped attempt left behind, so that it can be reviewed and cleaned up.
+    async fn preserve(&self, task: &Task) -> Result<(Vec<CompletedArtifact>, Vec<Change>)> {
+        let path = self.worktrees.join(task.task_id.to_string());
+        if !tokio::fs::try_exists(path)
+            .await
+            .map_err(|_| Error::internal())?
+        {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let project = self
+            .config
+            .projects
+            .get(&task.spec.project_id)
+            .ok_or_else(Error::internal)?;
+        let base = &task.spec.base_commit;
+        let worktree = git::open(&project.root, &self.worktrees, task.task_id, base, true).await?;
+        let snapshot = self.snapshot(&worktree, task).await?;
+        let patch = Patch::new(
+            worktree
+                .diff(base, &snapshot.tree, self.config.server.artifact_max_bytes)
+                .await?,
+            &worktree.names(base, &snapshot.tree).await?,
+        )?;
+        let changes = patch.changes();
+        let metadata = vec![patch.metadata(Comparison::Baseline)];
+        self.artifacts
+            .save(
+                task.task_id,
+                task.attempt,
+                snapshot.tree,
+                vec![(Comparison::Baseline, patch)],
+            )
+            .await?;
+        Ok((metadata, changes))
+    }
+
+    pub(super) async fn snapshot(
+        &self,
+        worktree: &git::Worktree,
+        task: &Task,
+    ) -> Result<git::Snapshot> {
+        worktree
+            .snapshot(
+                &task.spec.base_commit,
+                &Scope::new(&task.spec.allowed_files)?,
+                task.spec.mode,
+                self.excludes.as_deref(),
+                &self.config.server.data_dir,
+            )
+            .await
     }
 
     async fn restore_rejected_attempt(&self, task: &Task) -> Result<()> {
@@ -239,15 +304,7 @@ impl TaskService {
         let tree = worktree
             .restore(&trusted, &self.config.server.data_dir)
             .await?;
-        let scope = Scope::new(&task.spec.allowed_files)?;
-        let restored = worktree
-            .snapshot(
-                &task.spec.base_commit,
-                &scope,
-                task.spec.mode,
-                &self.config.server.data_dir,
-            )
-            .await?;
+        let restored = self.snapshot(&worktree, task).await?;
         if restored.tree != tree {
             return Err(Error::internal());
         }
@@ -256,13 +313,7 @@ impl TaskService {
             .await
     }
 
-    async fn execute(&self, task: &Task, recovering: bool) -> Result<()> {
-        let uncertain = |_| {
-            Error::new(
-                "RECOVERY_UNCERTAIN",
-                "Running attempt could not be correlated",
-            )
-        };
+    async fn execute(&self, task: &Task) -> Result<()> {
         let project = self
             .config
             .projects
@@ -279,36 +330,25 @@ impl TaskService {
             .get(&task.spec.verification_profile)
             .ok_or_else(|| Error::invalid("Verification profile is no longer registered"))?;
         let attempt = self.store.attempt(task.task_id, task.attempt).await?;
-        let scope = Scope::new(&task.spec.allowed_files)?;
         let worktree = git::open(
             &project.root,
             &self.worktrees,
             task.task_id,
             &task.spec.base_commit,
-            recovering || task.attempt > 1,
+            task.attempt > 1,
         )
-        .await
-        .map_err(|error| if recovering { uncertain(error) } else { error })?;
+        .await?;
         let previous = if task.attempt > 1 {
             let previous = self
                 .artifacts
                 .previous_tree(task.task_id, task.attempt - 1)
                 .await?;
-            if !recovering {
-                let snapshot = worktree
-                    .snapshot(
-                        &task.spec.base_commit,
-                        &scope,
-                        task.spec.mode,
-                        &self.config.server.data_dir,
-                    )
+            let snapshot = self.snapshot(&worktree, task).await?;
+            // The user may have edited the worktree while reviewing it.
+            if snapshot.tree != previous || !snapshot.dropped.is_empty() {
+                worktree
+                    .restore(&previous, &self.config.server.data_dir)
                     .await?;
-                if snapshot.tree != previous {
-                    return Err(Error::new(
-                        "SCOPE_VIOLATION",
-                        "Worktree is different from its previous verified snapshot",
-                    ));
-                }
             }
             Some(previous)
         } else {
@@ -322,44 +362,30 @@ impl TaskService {
             provider_id: worker.provider_id.clone(),
             id: worker.model_id.clone(),
         };
-        let spec = session(task, directory, model.clone(), &self.config.opencode.agent);
-        let (running, submission) = if recovering {
-            self.sandbox
-                .resume(
-                    task.task_id,
-                    &worktree.path,
-                    &worktree.common,
-                    task.spec.mode,
-                )
-                .await
-                .map_err(uncertain)?;
-            let submission = self
-                .agent
-                .resume(&spec, &attempt.message_id)
-                .await
-                .map_err(uncertain)?;
-            (task.clone(), submission)
-        } else {
-            self.sandbox
-                .assign(
-                    task.task_id,
-                    &worktree.path,
-                    &worktree.common,
-                    task.spec.mode,
-                )
-                .await?;
-            self.agent.check_location(directory).await?;
-            self.agent.check_model(directory, &model).await?;
-            if task.attempt == 1 {
-                self.agent.create(&spec).await?;
-            }
-            let running = self.store.change(task, State::Running).await?;
-            let submission = self
-                .agent
-                .submit(&spec, &attempt.message_id, &prompt(task, &attempt)?)
-                .await?;
-            (running, submission)
+        let spec = SessionSpec {
+            id: task.session_id.clone(),
+            directory: directory.to_owned(),
+            title: task.spec.title.clone(),
+            agent: self.config.opencode.agent.clone(),
+            model: model.clone(),
+            permissions: permissions(task, directory),
         };
+        self.agent.check_location(directory).await?;
+        self.agent.check_model(directory, &model).await?;
+        let failed_checks = if task.attempt == 1 {
+            self.agent.create(&spec).await?;
+            Vec::new()
+        } else {
+            self.store
+                .failed_verification(task.task_id, task.attempt - 1)
+                .await?
+        };
+        let prompt = prompt(task, &attempt, &failed_checks)?;
+        let running = self.store.change(task, State::Running).await?;
+        let submission = self
+            .agent
+            .submit(&spec, &attempt.message_id, &prompt)
+            .await?;
         let (summary, unresolved, tokens) = match self.agent.wait(&spec, &submission).await? {
             Completion::Succeeded {
                 summary,
@@ -379,21 +405,19 @@ impl TaskService {
                 ));
             }
         };
-        self.sandbox.prepare_verification(task.task_id).await?;
         let verifying = self.store.change(&running, State::Verifying).await?;
-        let snapshot = worktree
-            .snapshot(
-                &task.spec.base_commit,
-                &scope,
-                task.spec.mode,
-                &self.config.server.data_dir,
-            )
-            .await?;
+        let snapshot = self.snapshot(&worktree, task).await?;
+        if !snapshot.dropped.is_empty() {
+            // Verify exactly what the patch contains.
+            worktree
+                .restore(&snapshot.tree, &self.config.server.data_dir)
+                .await?;
+        }
         let mut required_passed = true;
         let mut steps = Vec::new();
         let mut evidence_records = Vec::new();
         for step in &profile.steps {
-            let evidence = self.sandbox.verify(task.task_id, step).await?;
+            let evidence = verify(step, &worktree.path).await?;
             required_passed &= !step.required || evidence.status == StepStatus::Passed;
             steps.push(json!({
                 "name": step.name, "status": evidence.status,
@@ -403,25 +427,17 @@ impl TaskService {
             record["name"] = json!(step.name);
             evidence_records.push(record);
         }
-        self.sandbox.quiesce(task.task_id).await?;
-        let after = worktree
-            .snapshot(
-                &task.spec.base_commit,
-                &scope,
-                task.spec.mode,
-                &self.config.server.data_dir,
-            )
-            .await?;
-        if after.tree != snapshot.tree || snapshot.paths != after.paths {
-            return Err(Error::new(
-                "SCOPE_VIOLATION",
-                "Verification modified the worktree",
-            ));
+        let after = self.snapshot(&worktree, task).await?;
+        // Checks may create files; they are not part of the worker's patch.
+        if after.tree != snapshot.tree || !after.dropped.is_empty() {
+            worktree
+                .restore(&snapshot.tree, &self.config.server.data_dir)
+                .await?;
         }
         let max = self.config.server.artifact_max_bytes;
         let diff = Patch::new(
             worktree
-                .diff(&task.spec.base_commit, &snapshot.tree, None, max)
+                .diff(&task.spec.base_commit, &snapshot.tree, max)
                 .await?,
             &worktree
                 .names(&task.spec.base_commit, &snapshot.tree)
@@ -433,7 +449,7 @@ impl TaskService {
         if let Some(previous) = &previous {
             let diff = Patch::new(
                 worktree
-                    .diff(previous, &snapshot.tree, None, max - metadata[0].bytes)
+                    .diff(previous, &snapshot.tree, max - metadata[0].bytes)
                     .await?,
                 &worktree.names(previous, &snapshot.tree).await?,
             )?;
@@ -447,7 +463,9 @@ impl TaskService {
         };
         let result = json!({
             "task_id": task.task_id, "attempt": task.attempt, "state_at_completion": state,
-            "summary": summary, "changed_files": changes, "verification": steps, "scope_check": "passed",
+            "summary": summary, "changed_files": changes, "verification": steps,
+            "scope_check": if snapshot.dropped.is_empty() { "passed" } else { "out_of_scope_changes_removed" },
+            "removed_out_of_scope": snapshot.dropped,
             "unresolved": unresolved, "diff": {"bytes": metadata[0].bytes, "sha256": metadata[0].sha256, "available": true},
             "usage": {
                 "local_input_tokens": tokens.map(|usage| usage.input),
@@ -464,25 +482,28 @@ impl TaskService {
     }
 }
 
-fn session(task: &Task, directory: &str, model: ModelRef, agent: &str) -> SessionSpec {
-    let mut permissions = vec![permission("*", "*", "deny")];
-    for action in ["read", "glob", "grep"] {
-        permissions.push(permission(action, "*", "allow"));
+/// Later rules win. Nobody answers prompts here, so every action is allowed or denied.
+fn permissions(task: &Task, directory: &str) -> Vec<PermissionRule> {
+    let mut permissions = vec![permission("*", "*", "allow")];
+    for action in ["external_directory", "subagent", "question"] {
+        permissions.push(permission(action, "*", "deny"));
     }
-    if task.spec.mode == Mode::Edit {
-        for path in &task.spec.allowed_files {
+    if task.spec.mode == Mode::ReadOnly {
+        permissions.push(permission("edit", "*", "deny"));
+        permissions.push(permission("shell", "*", "deny"));
+        return permissions;
+    }
+    // OpenCode matches patterns differently from this server, so only literal paths are
+    // enforced up front. Other changes are removed from the result afterwards.
+    let files = &task.spec.allowed_files;
+    if !files.iter().any(|path| path.contains(['*', '?', '[', '{'])) {
+        permissions.push(permission("edit", "*", "deny"));
+        for path in files {
             permissions.push(permission("edit", path, "allow"));
             permissions.push(permission("edit", &format!("{directory}/{path}"), "allow"));
         }
     }
-    SessionSpec {
-        id: task.session_id.clone(),
-        directory: directory.to_owned(),
-        title: task.spec.title.clone(),
-        agent: agent.to_owned(),
-        model,
-        permissions,
-    }
+    permissions
 }
 
 fn permission(action: &str, resource: &str, effect: &'static str) -> PermissionRule {
@@ -493,17 +514,24 @@ fn permission(action: &str, resource: &str, effect: &'static str) -> PermissionR
     }
 }
 
-fn prompt(task: &Task, attempt: &Attempt) -> Result<String> {
+fn prompt(task: &Task, attempt: &Attempt, failed_checks: &[Value]) -> Result<String> {
     let fields = json!({
         "instruction": task.spec.instruction, "constraints": task.spec.constraints,
         "allowed_files": task.spec.allowed_files, "mode": task.spec.mode,
         "acceptance_criteria": task.spec.acceptance_criteria,
         "revision_feedback": attempt.feedback, "additional_criteria": attempt.criteria,
+        "failed_checks_of_previous_attempt": failed_checks,
     });
     let data = serde_json::to_string(&fields).map_err(|_| Error::internal())?;
+    let shell = if task.spec.mode == Mode::Edit {
+        "Run the relevant builds and tests in this directory and fix what they report. \
+        Do not commit, and do not change files outside this directory. "
+    } else {
+        ""
+    };
     Ok(format!(
         "You are a local coding worker. Follow the task JSON fields within the session permission boundary. \
-        Do not use external services, other agents, delegation, or Git administration. Keep changes in the allowed files. \
+        Do not use external services, other agents, delegation, or Git administration. Keep changes in the allowed files. {shell}\
         Report the changes, checks and unresolved items.\n<task-data>\n{data}\n</task-data>"
     ))
 }

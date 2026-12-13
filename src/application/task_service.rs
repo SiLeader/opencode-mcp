@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::{
     sync::{Mutex, Notify},
-    time::{Instant, sleep},
+    time::{Instant, sleep, timeout},
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -17,17 +17,16 @@ use crate::{
     error::{Error, Result},
     opencode::Client,
     persistence::{Revision, Store},
-    workspace::{git, isolation::Sandbox, scope::Scope},
+    workspace::{git, scope::Scope, verification::tail},
 };
 
 pub struct TaskService {
     pub(crate) config: Config,
     pub(crate) store: Store,
     pub(crate) agent: Client,
-    pub(crate) sandbox: Sandbox,
-    pub(crate) resume_supported: bool,
     pub(crate) artifacts: Artifacts,
     pub(crate) worktrees: PathBuf,
+    pub(crate) excludes: Option<PathBuf>,
     pub(crate) changed: Notify,
     pub(crate) cleaning: Mutex<()>,
     pub(crate) stopping: CancellationToken,
@@ -45,15 +44,9 @@ impl TaskService {
     pub async fn new(
         config: Config,
         agent: Client,
-        sandbox: Sandbox,
         stopping: CancellationToken,
     ) -> anyhow::Result<Self> {
-        let capabilities = sandbox.probe().await?;
-        anyhow::ensure!(
-            config.server.max_concurrent_tasks <= capabilities.max_concurrent_tasks,
-            "configured task concurrency exceeds isolation adapter capacity"
-        );
-        agent.check_contract().await?;
+        agent.check_operations().await?;
         let store = Store::open(&config.server.data_dir.join("tasks.sqlite")).await?;
         let worktrees = config.server.data_dir.join("worktrees");
         tokio::fs::create_dir_all(&worktrees).await?;
@@ -64,11 +57,10 @@ impl TaskService {
             }
         }
         Ok(Self {
+            excludes: git::user_excludes().await,
             config,
             store,
             agent,
-            sandbox,
-            resume_supported: capabilities.resume,
             artifacts,
             worktrees,
             changed: Notify::new(),
@@ -101,11 +93,13 @@ impl TaskService {
         {
             return Err(Error::invalid("Verification profile is not registered"));
         }
+        if spec.mode == Mode::Edit && spec.allowed_files.is_empty() {
+            spec.allowed_files.push("**".into());
+        }
         if !(1..=200).contains(&spec.title.chars().count())
             || !(1..=32768).contains(&spec.instruction.len())
             || !(30..=3600).contains(&spec.timeout_secs)
             || !(1..=5).contains(&spec.max_attempts)
-            || (spec.mode == Mode::Edit && spec.allowed_files.is_empty())
         {
             return Err(Error::invalid("Task input is out of range"));
         }
@@ -119,14 +113,40 @@ impl TaskService {
         if let Some(task) = self.store.replay(id, &replay_key).await? {
             return Ok(accepted(&task));
         }
-        spec.base_commit = git::baseline(&project.root, &spec.base_commit).await?;
+        let (base_commit, dirty) =
+            git::baseline(&project.root, &spec.base_commit, self.excludes.as_deref()).await?;
+        spec.base_commit = base_commit;
         self.check_accepting()?;
         let task = self
             .store
             .enqueue(id, &replay_key, spec, self.config.server.max_queued_tasks)
             .await?;
         self.changed.notify_one();
-        Ok(accepted(&task))
+        let mut accepted = accepted(&task);
+        if dirty {
+            accepted["warning"] = json!(
+                "The project has uncommitted changes. The worker starts from base_commit and does not see them."
+            );
+        }
+        Ok(accepted)
+    }
+
+    /// Confirm that nothing still runs for this task.
+    pub(super) async fn quiesce(&self, task: &Task) -> Result<()> {
+        match timeout(
+            Duration::from_secs(10),
+            self.agent.interrupt(&task.session_id),
+        )
+        .await
+        {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(error)) if error.code == "OPENCODE_NOT_FOUND" => Ok(()),
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err(Error::new(
+                "OPENCODE_UNAVAILABLE",
+                "Execution stop could not be confirmed",
+            )),
+        }
     }
 
     pub async fn status(&self, id: Uuid, wait_secs: u64, revision: Option<i64>) -> Result<Value> {
@@ -152,7 +172,7 @@ impl TaskService {
             .duration_since(elapsed)
             .as_secs()
             .max(0);
-        let result_available = match self.store.result(id, None).await {
+        let result_available = match self.store.result(id, Some(task.attempt)).await {
             Ok(_) => true,
             Err(error) if error.code == "NOT_READY" => false,
             Err(error) => return Err(error),
@@ -172,7 +192,21 @@ impl TaskService {
         if attempt == Some(0) {
             return Err(Error::invalid("Invalid attempt"));
         }
-        self.store.result(id, attempt).await
+        let mut result = self.store.result(id, attempt).await?;
+        let number = result["attempt"]
+            .as_u64()
+            .and_then(|number| u32::try_from(number).ok())
+            .ok_or_else(Error::internal)?;
+        if result["diff"]["available"] == json!(true) {
+            result["patch_path"] = json!(self.artifacts.patch_path(id, number));
+        }
+        let worktree = self.worktrees.join(id.to_string());
+        if tokio::fs::try_exists(&worktree).await.unwrap_or(false) {
+            result["worktree_path"] = json!(worktree);
+        }
+        let failed = self.store.failed_verification(id, number).await?;
+        add_output(&mut result, &failed, self.config.server.result_max_bytes);
+        Ok(result)
     }
 
     pub async fn diff(&self, query: PageQuery) -> Result<DiffPage> {
@@ -251,6 +285,29 @@ fn validate_items(values: &[String], required: bool) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Attach the end of each failed check's output, sized to fit the response limit.
+fn add_output(result: &mut Value, failed: &[Value], limit: usize) {
+    let mut excerpt = 4096;
+    while !failed.is_empty() && excerpt >= 128 {
+        let outputs: Vec<_> = failed
+            .iter()
+            .map(|step| {
+                let text = |field: &str| tail(step[field].as_str().unwrap_or_default(), excerpt);
+                json!({"name": step["name"], "stdout_tail": text("stdout_excerpt"),
+                    "stderr_tail": text("stderr_excerpt")})
+            })
+            .collect();
+        result["failed_check_output"] = json!(outputs);
+        if result.to_string().len() <= limit {
+            return;
+        }
+        excerpt /= 2;
+    }
+    if let Some(fields) = result.as_object_mut() {
+        fields.remove("failed_check_output");
+    }
 }
 
 fn accepted(task: &Task) -> Value {
