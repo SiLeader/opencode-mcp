@@ -17,13 +17,13 @@ const SCAN_LIMIT: usize = 4 * 1024 * 1024;
 
 pub struct Worktree {
     pub path: PathBuf,
-    pub common: PathBuf,
     metadata_dir: PathBuf,
 }
 
 pub struct Snapshot {
     pub tree: String,
-    pub paths: Vec<String>,
+    /// Changed paths that were left out because they are not permitted.
+    pub dropped: Vec<String>,
 }
 
 fn git() -> Command {
@@ -171,16 +171,8 @@ async fn check_config(root: &Path) -> Result<()> {
     Ok(())
 }
 
-pub async fn baseline(root: &Path, revision: &str) -> Result<String> {
-    let (sha, dirty) = inspect_baseline(root, revision, None).await?;
-    if dirty {
-        return Err(Error::invalid("Project worktree must be clean"));
-    }
-    Ok(sha)
-}
-
 /// Resolve a commit and report whether the source has uncommitted changes.
-pub async fn inspect_baseline(
+pub async fn baseline(
     root: &Path,
     revision: &str,
     excludes: Option<&Path>,
@@ -245,11 +237,7 @@ pub async fn open(
             .arg(commit);
         run_for(command, 8192, Duration::from_secs(120)).await?;
     }
-    let result = Worktree {
-        path,
-        common,
-        metadata_dir,
-    };
+    let result = Worktree { path, metadata_dir };
     result.check_registration().await?;
     Ok(result)
 }
@@ -380,70 +368,16 @@ impl Worktree {
         command
     }
 
-    async fn inspect_changes(&self, base: &str, scope: &Scope, mode: Mode) -> Result<Vec<String>> {
-        let mut untracked = self.command();
-        untracked.args(["ls-files", "--others", "-z"]);
-        let mut changes = std::collections::BTreeSet::new();
-        for command in [self.name_diff(&[base]), untracked] {
-            for raw in run(command, SCAN_LIMIT)
-                .await?
-                .split(|byte| *byte == 0)
-                .filter(|raw| !raw.is_empty())
-            {
-                let path = std::str::from_utf8(raw)
-                    .map_err(|_| Error::new("SCOPE_VIOLATION", "Non-UTF-8 change path"))?;
-                validate_path(path)
-                    .map_err(|_| Error::new("SCOPE_VIOLATION", "Unsafe change path"))?;
-                if mode == Mode::ReadOnly {
-                    return Err(Error::new(
-                        "SCOPE_VIOLATION",
-                        "Read-only worktree was modified",
-                    ));
-                }
-                scope.check(path)?;
-                if !self.is_regular(path).await? {
-                    return Err(Error::new(
-                        "SCOPE_VIOLATION",
-                        "Special files and links are not permitted",
-                    ));
-                }
-                changes.insert(path.to_owned());
-            }
-        }
-        if !run(self.name_diff(&["--cached", base]), SCAN_LIMIT)
-            .await?
-            .is_empty()
-        {
-            return Err(Error::new(
-                "SCOPE_VIOLATION",
-                "Unexpected staged or Git metadata changes",
-            ));
-        }
-        Ok(changes.into_iter().collect())
-    }
-
-    pub async fn snapshot(
-        &self,
-        base: &str,
-        scope: &Scope,
-        mode: Mode,
-        private_dir: &Path,
-    ) -> Result<Snapshot> {
-        self.check_registration().await?;
-        let paths = self.inspect_changes(base, scope, mode).await?;
-        self.write_tree(base, paths, private_dir).await
-    }
-
-    /// Snapshot only the permitted changes, returning the paths that were left out.
+    /// Snapshot only the permitted changes.
     /// Ignored files such as build output are not changes here.
-    pub async fn snapshot_in_scope(
+    pub async fn snapshot(
         &self,
         base: &str,
         scope: &Scope,
         mode: Mode,
         excludes: Option<&Path>,
         private_dir: &Path,
-    ) -> Result<(Snapshot, Vec<String>)> {
+    ) -> Result<Snapshot> {
         self.check_registration().await?;
         let mut untracked = self.command();
         exclude(&mut untracked, excludes);
@@ -468,10 +402,11 @@ impl Worktree {
                 }
             }
         }
-        let snapshot = self
-            .write_tree(base, paths.into_iter().collect(), private_dir)
-            .await?;
-        Ok((snapshot, dropped.into_iter().collect()))
+        let paths: Vec<_> = paths.into_iter().collect();
+        Ok(Snapshot {
+            tree: self.write_tree(base, &paths, private_dir).await?,
+            dropped: dropped.into_iter().collect(),
+        })
     }
 
     /// Whether a changed path is absent or reached only through directories and regular files.
@@ -489,12 +424,7 @@ impl Worktree {
         Ok(true)
     }
 
-    async fn write_tree(
-        &self,
-        base: &str,
-        paths: Vec<String>,
-        private_dir: &Path,
-    ) -> Result<Snapshot> {
+    async fn write_tree(&self, base: &str, paths: &[String], private_dir: &Path) -> Result<String> {
         let scratch = tempfile::tempdir_in(private_dir).map_err(|_| Error::internal())?;
         let index = scratch.path().join("index");
         let mut load_index = self.command();
@@ -519,10 +449,7 @@ impl Worktree {
         if !is_full_sha(tree) {
             return Err(Error::internal());
         }
-        Ok(Snapshot {
-            tree: tree.to_owned(),
-            paths,
-        })
+        Ok(tree.to_owned())
     }
 
     pub async fn diff(&self, from: &str, to: &str, limit: usize) -> Result<Vec<u8>> {

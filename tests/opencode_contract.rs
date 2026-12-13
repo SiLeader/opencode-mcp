@@ -10,23 +10,26 @@ fn client(server: &MockServer) -> Client {
 }
 
 #[tokio::test]
-async fn mismatched_versions_and_redirects_fail_closed() {
+async fn missing_operations_and_redirects_fail_closed() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
-        .and(path("/api/info"))
+        .and(path("/openapi.json"))
         .and(header("Authorization", "Basic b3BlbmNvZGU6Zml4dHVyZQ=="))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"version":"2.6.0"})))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"paths": {"/api/session": {"post": {}}}})),
+        )
         .expect(1)
         .mount(&server)
         .await;
     assert_eq!(
-        client(&server).check_version().await.unwrap_err().code,
+        client(&server).check_operations().await.unwrap_err().code,
         "API_INCOMPATIBLE"
     );
 
     server.reset().await;
     Mock::given(method("GET"))
-        .and(path("/api/info"))
+        .and(path("/openapi.json"))
         .respond_with(ResponseTemplate::new(302).insert_header("location", "/leak"))
         .expect(1)
         .mount(&server)
@@ -37,7 +40,7 @@ async fn mismatched_versions_and_redirects_fail_closed() {
         .mount(&server)
         .await;
     assert_eq!(
-        client(&server).check_version().await.unwrap_err().code,
+        client(&server).check_operations().await.unwrap_err().code,
         "API_INCOMPATIBLE"
     );
 }

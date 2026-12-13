@@ -18,7 +18,7 @@ fn fixture_git(path: &Path, args: &[&str]) {
 }
 
 #[tokio::test]
-async fn dirty_sources_and_links_or_files_outside_scope_are_rejected() {
+async fn links_and_files_outside_scope_are_left_out_of_the_snapshot() {
     let temp = TempDir::new().unwrap();
     let directory = temp.path().canonicalize().unwrap();
     let source = directory.join("source");
@@ -41,40 +41,37 @@ async fn dirty_sources_and_links_or_files_outside_scope_are_rejected() {
         ],
     );
     fs::write(source.join("dirty"), "untracked\n").unwrap();
-    assert_eq!(
-        git::baseline(&source, "HEAD").await.unwrap_err().code,
-        "INVALID_ARGUMENT"
-    );
+    let (base, dirty) = git::baseline(&source, "HEAD", None).await.unwrap();
+    assert!(dirty);
     fs::remove_file(source.join("dirty")).unwrap();
-    let base = git::baseline(&source, "HEAD").await.unwrap();
+    assert_eq!(
+        git::baseline(&source, "HEAD", None).await.unwrap(),
+        (base.clone(), false)
+    );
     let worktree = git::open(&source, &managed, Uuid::new_v4(), &base, false)
         .await
         .unwrap();
     let scope = Scope::new(&["allowed".into()]).unwrap();
 
     fs::write(worktree.path.join("other"), "outside scope\n").unwrap();
-    let result = worktree
-        .snapshot(&base, &scope, Mode::Edit, &directory)
-        .await;
-    assert!(result.is_err_and(|error| error.code == "SCOPE_VIOLATION"));
-    fs::remove_file(worktree.path.join("other")).unwrap();
-
     symlink(source.join("tracked"), worktree.path.join("allowed")).unwrap();
-    let result = worktree
-        .snapshot(&base, &scope, Mode::Edit, &directory)
-        .await;
-    assert!(result.is_err_and(|error| error.code == "SCOPE_VIOLATION"));
+    let snapshot = worktree
+        .snapshot(&base, &scope, Mode::Edit, None, &directory)
+        .await
+        .unwrap();
+    assert_eq!(snapshot.dropped, ["allowed", "other"]);
     assert_eq!(
         fs::read_to_string(source.join("tracked")).unwrap(),
         "base\n"
     );
     let tree = worktree.restore(&base, &directory).await.unwrap();
     let restored = worktree
-        .snapshot(&base, &scope, Mode::Edit, &directory)
+        .snapshot(&base, &scope, Mode::Edit, None, &directory)
         .await
         .unwrap();
+    assert_eq!(tree, snapshot.tree);
     assert_eq!(tree, restored.tree);
-    assert!(restored.paths.is_empty());
+    assert!(restored.dropped.is_empty());
     assert!(!worktree.path.join("allowed").exists());
     let rejected = fs::read_dir(directory.join("quarantine"))
         .unwrap()

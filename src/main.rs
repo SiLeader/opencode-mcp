@@ -7,7 +7,6 @@ use local_agent_mcp::{
     config::Config,
     mcp::DelegationServer,
     opencode::{Client, ManagedServer},
-    workspace::isolation::Sandbox,
 };
 use rmcp::{ServiceExt, transport::stdio};
 use tokio::signal::unix::{SignalKind, signal};
@@ -39,38 +38,18 @@ async fn run() -> Result<()> {
 
     let args = Args::parse();
     let mut config = Config::load(&args.config)?;
-    if config.lightweight() {
-        let _instance_lock = config.lock_instance()?;
-        let (mut opencode, client) =
-            ManagedServer::start(&config.opencode.binary, &config.server.data_dir).await?;
-        let result = serve(config, client, Sandbox::Direct, Some(&mut opencode)).await;
-        opencode.stop().await;
-        return result;
-    }
-    let _server_lock = config.lock_data_directory()?;
-    let credential = std::env::var(&config.opencode.credential_env)
-        .context("OpenCode credential unavailable")?;
-    let client = Client::new(
-        config
-            .opencode
-            .base_url
-            .parse()
-            .context("invalid OpenCode origin")?,
-        credential.into(),
-    )?;
-    let sandbox = Sandbox::new(&config.isolation.adapter)?;
-    serve(config, client, sandbox, None).await
+    let _instance_lock = config.lock_instance()?;
+    let (mut opencode, client) =
+        ManagedServer::start(&config.opencode.binary, &config.server.data_dir).await?;
+    let result = serve(config, client, &mut opencode).await;
+    opencode.stop().await;
+    result
 }
 
-async fn serve(
-    config: Config,
-    client: Client,
-    sandbox: Sandbox,
-    opencode: Option<&mut ManagedServer>,
-) -> Result<()> {
+async fn serve(config: Config, client: Client, opencode: &mut ManagedServer) -> Result<()> {
     let shutdown_timeout = Duration::from_secs(config.server.shutdown_timeout_secs);
     let shutdown = CancellationToken::new();
-    let service = Arc::new(TaskService::new(config, client, sandbox, shutdown.clone()).await?);
+    let service = Arc::new(TaskService::new(config, client, shutdown.clone()).await?);
     let server = DelegationServer::new(Arc::clone(&service))
         .serve(stdio())
         .await?;
@@ -83,12 +62,7 @@ async fn serve(
         result = server.waiting() => result.map(|_| ()).map_err(Into::into),
         interrupted = tokio::signal::ctrl_c() => interrupted.map_err(Into::into),
         _ = termination.recv() => Ok(()),
-        () = async {
-            match opencode {
-                Some(server) => server.exited().await,
-                None => std::future::pending().await,
-            }
-        } => Err(anyhow::anyhow!("OpenCode exited; see opencode.log in the data directory")),
+        () = opencode.exited() => Err(anyhow::anyhow!("OpenCode exited; see opencode.log in the data directory")),
         result = &mut scheduler => { scheduler_failure = Some(result); Ok(()) },
     };
     shutdown.cancel();

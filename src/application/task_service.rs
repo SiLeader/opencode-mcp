@@ -17,19 +17,13 @@ use crate::{
     error::{Error, Result},
     opencode::Client,
     persistence::{Revision, Store},
-    workspace::{
-        git,
-        isolation::{Sandbox, tail},
-        scope::Scope,
-    },
+    workspace::{git, scope::Scope, verification::tail},
 };
 
 pub struct TaskService {
     pub(crate) config: Config,
     pub(crate) store: Store,
     pub(crate) agent: Client,
-    pub(crate) sandbox: Sandbox,
-    pub(crate) resume_supported: bool,
     pub(crate) artifacts: Artifacts,
     pub(crate) worktrees: PathBuf,
     pub(crate) excludes: Option<PathBuf>,
@@ -50,19 +44,9 @@ impl TaskService {
     pub async fn new(
         config: Config,
         agent: Client,
-        sandbox: Sandbox,
         stopping: CancellationToken,
     ) -> anyhow::Result<Self> {
-        let capabilities = sandbox.probe().await?;
-        anyhow::ensure!(
-            config.server.max_concurrent_tasks <= capabilities.max_concurrent_tasks,
-            "configured task concurrency exceeds isolation adapter capacity"
-        );
-        if config.lightweight() {
-            agent.check_operations().await?;
-        } else {
-            agent.check_contract().await?;
-        }
+        agent.check_operations().await?;
         let store = Store::open(&config.server.data_dir.join("tasks.sqlite")).await?;
         let worktrees = config.server.data_dir.join("worktrees");
         tokio::fs::create_dir_all(&worktrees).await?;
@@ -72,18 +56,11 @@ impl TaskService {
                 tracing::warn!(task_id = %id, attempt, "Snapshot has no committed artifact record");
             }
         }
-        let excludes = if config.lightweight() {
-            git::user_excludes().await
-        } else {
-            None
-        };
         Ok(Self {
-            excludes,
+            excludes: git::user_excludes().await,
             config,
             store,
             agent,
-            sandbox,
-            resume_supported: capabilities.resume,
             artifacts,
             worktrees,
             changed: Notify::new(),
@@ -116,14 +93,13 @@ impl TaskService {
         {
             return Err(Error::invalid("Verification profile is not registered"));
         }
-        if self.config.lightweight() && spec.mode == Mode::Edit && spec.allowed_files.is_empty() {
+        if spec.mode == Mode::Edit && spec.allowed_files.is_empty() {
             spec.allowed_files.push("**".into());
         }
         if !(1..=200).contains(&spec.title.chars().count())
             || !(1..=32768).contains(&spec.instruction.len())
             || !(30..=3600).contains(&spec.timeout_secs)
             || !(1..=5).contains(&spec.max_attempts)
-            || (spec.mode == Mode::Edit && spec.allowed_files.is_empty())
         {
             return Err(Error::invalid("Task input is out of range"));
         }
@@ -137,15 +113,9 @@ impl TaskService {
         if let Some(task) = self.store.replay(id, &replay_key).await? {
             return Ok(accepted(&task));
         }
-        let dirty;
-        if self.config.lightweight() {
-            (spec.base_commit, dirty) =
-                git::inspect_baseline(&project.root, &spec.base_commit, self.excludes.as_deref())
-                    .await?;
-        } else {
-            spec.base_commit = git::baseline(&project.root, &spec.base_commit).await?;
-            dirty = false;
-        }
+        let (base_commit, dirty) =
+            git::baseline(&project.root, &spec.base_commit, self.excludes.as_deref()).await?;
+        spec.base_commit = base_commit;
         self.check_accepting()?;
         let task = self
             .store
@@ -163,25 +133,20 @@ impl TaskService {
 
     /// Confirm that nothing still runs for this task.
     pub(super) async fn quiesce(&self, task: &Task) -> Result<()> {
-        if self.config.lightweight() {
-            match timeout(
-                Duration::from_secs(10),
-                self.agent.interrupt(&task.session_id),
-            )
-            .await
-            {
-                Ok(Ok(_)) => {}
-                Ok(Err(error)) if error.code == "OPENCODE_NOT_FOUND" => {}
-                Ok(Err(error)) => return Err(error),
-                Err(_) => {
-                    return Err(Error::new(
-                        "OPENCODE_UNAVAILABLE",
-                        "Execution stop could not be confirmed",
-                    ));
-                }
-            }
+        match timeout(
+            Duration::from_secs(10),
+            self.agent.interrupt(&task.session_id),
+        )
+        .await
+        {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(error)) if error.code == "OPENCODE_NOT_FOUND" => Ok(()),
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err(Error::new(
+                "OPENCODE_UNAVAILABLE",
+                "Execution stop could not be confirmed",
+            )),
         }
-        self.sandbox.quiesce(task.task_id).await
     }
 
     pub async fn status(&self, id: Uuid, wait_secs: u64, revision: Option<i64>) -> Result<Value> {
@@ -232,14 +197,12 @@ impl TaskService {
             .as_u64()
             .and_then(|number| u32::try_from(number).ok())
             .ok_or_else(Error::internal)?;
-        if self.config.lightweight() {
-            if result["diff"]["available"] == json!(true) {
-                result["patch_path"] = json!(self.artifacts.patch_path(id, number));
-            }
-            let worktree = self.worktrees.join(id.to_string());
-            if tokio::fs::try_exists(&worktree).await.unwrap_or(false) {
-                result["worktree_path"] = json!(worktree);
-            }
+        if result["diff"]["available"] == json!(true) {
+            result["patch_path"] = json!(self.artifacts.patch_path(id, number));
+        }
+        let worktree = self.worktrees.join(id.to_string());
+        if tokio::fs::try_exists(&worktree).await.unwrap_or(false) {
+            result["worktree_path"] = json!(worktree);
         }
         let failed = self.store.failed_verification(id, number).await?;
         add_output(&mut result, &failed, self.config.server.result_max_bytes);

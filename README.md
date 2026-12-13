@@ -2,15 +2,12 @@
 
 Codex や Claude Code をメインエージェントとし、実装を [OpenCode](https://opencode.ai/) に委譲する MCP サーバー。メインエージェントは設計、レビュー、統合を担当する。OpenCode はタスクごとの Git worktree で実装とテストを行い、元の作業ツリーは変更しない。
 
-| モード | 用途 | 必要なもの |
-|---|---|---|
-| 軽量 (`mode = "none"`) | 手元の OpenCode とモデル設定をそのまま使う | OpenCode V2（2.4.5 で確認）、Git |
-| 隔離 (`mode = "managed_sandbox"`) | ローカル LLM に限定し、Docker などで隔離する | [SANDBOX.md](SANDBOX.md) を参照 |
+必要なものは Git と OpenCode V2（2.4.5 で確認）。provider とモデルは手元の OpenCode の設定をそのまま使う。
 
 > [!WARNING]
-> 軽量モードに OS レベルの隔離はない。OpenCode と検証コマンドは現在のユーザー権限で動き、shell を使える。worktree の外への書き込みや外部通信は防げないため、信頼できるリポジトリとモデルで使う。
+> OS レベルの隔離はない。OpenCode と検証コマンドは現在のユーザー権限で動き、shell を使える。worktree の外への書き込みや外部通信は防げないため、信頼できるリポジトリとモデルで使う。
 
-## 軽量モードの導入
+## 導入
 
 1. ビルドしてインストールする。
 
@@ -18,7 +15,7 @@ Codex や Claude Code をメインエージェントとし、実装を [OpenCode
    cargo install --locked --path .
    ```
 
-2. [config.lightweight.example.toml](config.lightweight.example.toml) を `~/.config/local-agent-mcp/config.toml` などにコピーし、モデルとプロジェクトを書き換える。`root` は Git リポジトリの最上位を絶対パスで指定する。
+2. [config.example.toml](config.example.toml) を `~/.config/local-agent-mcp/config.toml` などにコピーし、モデルとプロジェクトを書き換える。`root` は Git リポジトリの最上位を絶対パスで指定する。
 
 3. クライアントに登録する。
 
@@ -52,7 +49,7 @@ Codex や Claude Code をメインエージェントとし、実装を [OpenCode
 4. 問題がなければ、結果の `patch_path` を `git apply` で適用する。
 5. `local_finalize_task` で判断を記録し、`local_cleanup_task` で worktree を削除する。
 
-## 軽量モードの動作
+## 動作
 
 - 作業は `base_commit`（既定は HEAD）から始まる。未コミットの変更は OpenCode から見えず、委譲時に `warning` を返す。
 - `allowed_files` を省略するとリポジトリ全体を変更できる。指定した場合、範囲外の変更は結果から除外し、`removed_out_of_scope` に記録する。検証は除外後の内容に対して行う。
@@ -71,4 +68,4 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
-設計は [SPEC.md](SPEC.md)、検証の記録は [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) を参照。
+設計は [SPEC.md](SPEC.md)、検証の記録は [VERIFICATION.md](VERIFICATION.md) を参照。

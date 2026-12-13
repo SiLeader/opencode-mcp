@@ -176,7 +176,7 @@ impl TaskService {
                         true,
                     )
                     .await?;
-                    let (current, _) = self.snapshot(&worktree, &task).await?;
+                    let current = self.snapshot(&worktree, &task).await?;
                     if current.tree != saved {
                         return Err(Error::new(
                             "CONFLICT",

@@ -7,10 +7,7 @@ use tokio::time::{Instant, sleep};
 use uuid::Uuid;
 
 use super::dto::*;
-use crate::{
-    config::OPENCODE_VERSION,
-    error::{Error, Result},
-};
+use crate::error::{Error, Result};
 
 const MAX_RESPONSE: usize = 16 * 1024 * 1024;
 const HISTORY_PAGE: &str = "20";
@@ -166,32 +163,8 @@ impl Client {
         Ok(info.version)
     }
 
-    pub async fn check_version(&self) -> Result<()> {
-        if self.version().await? != OPENCODE_VERSION {
-            return Err(Error::new(
-                "API_INCOMPATIBLE",
-                "OpenCode must be version 2.5.0",
-            ));
-        }
-        Ok(())
-    }
-
     /// Accepts any OpenCode release that still provides the V2 operations used here.
     pub async fn check_operations(&self) -> Result<()> {
-        let live = self.openapi().await?;
-        if REQUIRED_OPERATIONS
-            .iter()
-            .any(|(path, method)| live["paths"][path][method].is_null())
-        {
-            return Err(Error::new(
-                "API_INCOMPATIBLE",
-                "This OpenCode release lacks a required V2 API operation",
-            ));
-        }
-        Ok(())
-    }
-
-    async fn openapi(&self) -> Result<serde_json::Value> {
         let endpoint = self
             .base
             .join("/openapi.json")
@@ -201,19 +174,14 @@ impl Client {
             .get(endpoint)
             .timeout(RESPONSE_TIMEOUT)
             .basic_auth("opencode", Some(self.password.expose_secret()));
-        Self::json(request).await
-    }
-
-    pub async fn check_contract(&self) -> Result<()> {
-        self.check_version().await?;
-        let live = self.openapi().await?;
-        let pinned: serde_json::Value =
-            serde_json::from_str(include_str!("../../schemas/opencode-v2.json"))
-                .map_err(|_| Error::internal())?;
-        if live != pinned {
+        let live: serde_json::Value = Self::json(request).await?;
+        if REQUIRED_OPERATIONS
+            .iter()
+            .any(|(path, method)| live["paths"][path][method].is_null())
+        {
             return Err(Error::new(
                 "API_INCOMPATIBLE",
-                "OpenCode schema differs from the pinned contract",
+                "This OpenCode release lacks a required V2 API operation",
             ));
         }
         Ok(())
@@ -348,26 +316,6 @@ impl Client {
             Self::send(cancel, StatusCode::NO_CONTENT).await?;
         }
         Ok(has_forms)
-    }
-
-    pub async fn resume(&self, spec: &SessionSpec, id: &str) -> Result<Submission> {
-        Self::verify_session(spec, &self.session(&spec.id).await?)?;
-        let delivered: Envelope<Message> =
-            self.get(&["session", &spec.id, "message", id], &[]).await?;
-        if delivered.data.id != id
-            || !matches!(delivered.data.kind, MessageKind::User)
-            || delivered.data.time.is_none()
-        {
-            return Err(Error::new(
-                "API_INCOMPATIBLE",
-                "OpenCode delivery could not be matched",
-            ));
-        }
-        // Wait also correlates the terminal outcome to this delivery and a child assistant.
-        Ok(Submission {
-            id: id.to_owned(),
-            previous_idle: None,
-        })
     }
 
     pub async fn wait(&self, spec: &SessionSpec, submission: &Submission) -> Result<Completion> {
