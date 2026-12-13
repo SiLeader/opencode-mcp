@@ -117,7 +117,7 @@ Task の項目は [src/domain/task.rs](src/domain/task.rs) を参照。DB の保
   "constraints": ["公開APIを変更しない", "依存ライブラリを追加しない"],
   "acceptance_criteria": ["空文字を拒否する", "境界値のテストがある"],
   "verification_profile": "rust-default",
-  "timeout_secs": 900,
+  "timeout_secs": 3600,
   "max_attempts": 3
 }
 ```
@@ -135,7 +135,7 @@ Task の項目は [src/domain/task.rs](src/domain/task.rs) を参照。DB の保
 | constraints | 任意 | 最大32件、各2048 bytes |
 | acceptance_criteria | 必須 | 1〜32件、各2048 bytes |
 | verification_profile | 任意 | 登録済み ID、既定はプロジェクト設定 |
-| timeout_secs | 任意 | 30〜3600、既定900、attempt 単位 |
+| timeout_secs | 任意 | 30〜14400、既定3600。attempt ごとの、OpenCode の作業完了までの上限（検証は含まない） |
 | max_attempts | 任意 | 1〜5、既定3（初回を含む） |
 
 入力全体は最大64 KiB。元リポジトリに未コミットの変更がある場合は受付結果に `warning` を付ける。同じ request_id と同じ正規化済み入力は既存 Task を返す。異なる入力の再利用は CONFLICT。
@@ -280,7 +280,7 @@ stateDiagram-v2
     failed --> finalized: rejected
 ```
 
-上図は主要遷移。preparing からもキャンセル可能。タイムアウトは各実行段階に適用し、停止確認が必要な場合は cancelling を経由する。復旧時の不確実な実行は interrupted に遷移する。状態遷移は DB の条件付き更新により排他制御する。
+上図は主要遷移。preparing からもキャンセル可能。`timeout_secs` は preparing と running に適用する。verifying には適用せず、各検証ステップの `timeout_secs` で制限する。停止確認が必要な場合は cancelling を経由する。復旧時の不確実な実行は interrupted に遷移する。状態遷移は DB の条件付き更新により排他制御する。
 
 - queued: 永続キュー待ち。待ち時間上限3600秒（設定可能）。
 - preparing: 作業領域、ポリシー、モデル、セッションを準備。
@@ -446,7 +446,7 @@ SQLite テーブル: `tasks`, `attempts`, `artifacts`, `verification_results`, `
 | 項目 | 初期値 |
 |---|---|
 | MCP 受付目標 | 通常1秒以内（リポジトリの大きさに依存） |
-| タスク時間上限 | attempt あたり900秒 |
+| タスク時間上限 | attempt あたり3600秒（検証を除く） |
 | 修正回数 | 初回含め3 attempt |
 | 状態ポーリング | 3秒、最大30秒の長期ポーリング |
 | 結果レスポンス | 16 KiB |

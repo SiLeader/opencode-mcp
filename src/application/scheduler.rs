@@ -1,4 +1,10 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use serde_json::{Value, json};
 use tokio::{task::JoinSet, time::sleep};
@@ -121,15 +127,23 @@ impl TaskService {
             .as_secs()
             .max(0) as u64;
         let remaining = Duration::from_secs(task.spec.timeout_secs.saturating_sub(elapsed));
+        // Finished work must not be thrown away; checks have their own limits.
+        let worker_done = AtomicBool::new(false);
+        let timed_out = async {
+            sleep(remaining).await;
+            if worker_done.load(Ordering::Relaxed) {
+                std::future::pending::<()>().await;
+            }
+        };
         let mut stop = tokio::select! {
             biased;
             () = self.stopping.cancelled() => Some(Stop::Shutdown),
             _ = health.wait_for(|health| health.exits != exits) => Some(Stop::Recovery),
-            () = sleep(remaining) => Some(Stop::TimedOut),
+            () = timed_out => Some(Stop::TimedOut),
             cancelled = self.await_cancel(task.task_id) => {
                 Some(cancelled.err().map_or(Stop::Cancelled, Stop::Failed))
             },
-            result = self.execute(&task) => result.err().map(Stop::Failed),
+            result = self.execute(&task, &worker_done) => result.err().map(Stop::Failed),
         };
         if matches!(&stop, Some(Stop::Failed(error)) if error.code == "OPENCODE_UNAVAILABLE") {
             // A crash breaks connections shortly before the exit is noticed.
@@ -342,7 +356,7 @@ impl TaskService {
             .await
     }
 
-    async fn execute(&self, task: &Task) -> Result<()> {
+    async fn execute(&self, task: &Task, worker_done: &AtomicBool) -> Result<()> {
         let project = self
             .config
             .projects
@@ -434,6 +448,7 @@ impl TaskService {
                 ));
             }
         };
+        worker_done.store(true, Ordering::Relaxed);
         let verifying = self.store.change(&running, State::Verifying).await?;
         let snapshot = self.snapshot(&worktree, task).await?;
         if !snapshot.dropped.is_empty() {

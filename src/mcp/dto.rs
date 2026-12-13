@@ -4,7 +4,7 @@ use uuid::Uuid;
 
 use crate::{
     artifact::Comparison,
-    domain::task::{Mode, TaskSpec},
+    domain::task::{MAX_TIMEOUT_SECS, Mode, TaskSpec},
 };
 
 #[derive(Deserialize, JsonSchema, Serialize)]
@@ -37,8 +37,10 @@ pub struct Delegate {
     pub acceptance_criteria: Vec<String>,
     pub verification_profile: Option<String>,
     #[serde(default = "task_timeout")]
-    #[schemars(range(min = 30, max = 3600))]
-    /// Limit for one attempt, including its checks.
+    #[schemars(range(min = 30, max = MAX_TIMEOUT_SECS))]
+    /// Limit for the worker's part of one attempt; the checks that follow have their own limits.
+    /// Omit it unless the user asks for another limit: local models can be slow, and reaching
+    /// the limit ends the task.
     pub timeout_secs: u64,
     #[serde(default = "max_attempts")]
     #[schemars(range(min = 1, max = 5))]
@@ -50,7 +52,7 @@ fn head() -> String {
     "HEAD".into()
 }
 const fn task_timeout() -> u64 {
-    900
+    3600
 }
 const fn max_attempts() -> u32 {
     3

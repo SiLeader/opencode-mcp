@@ -13,7 +13,7 @@ use uuid::Uuid;
 use crate::{
     artifact::{Artifacts, DiffPage, PageQuery},
     config::Config,
-    domain::task::{Mode, State, Task, TaskSpec},
+    domain::task::{MAX_TIMEOUT_SECS, Mode, State, Task, TaskSpec},
     error::{Error, Result},
     opencode::{Client, ManagedServer},
     persistence::{Revision, Store},
@@ -106,7 +106,7 @@ impl TaskService {
         }
         if !(1..=200).contains(&spec.title.chars().count())
             || !(1..=32768).contains(&spec.instruction.len())
-            || !(30..=3600).contains(&spec.timeout_secs)
+            || !(30..=MAX_TIMEOUT_SECS).contains(&spec.timeout_secs)
             || !(1..=5).contains(&spec.max_attempts)
         {
             return Err(Error::invalid("Task input is out of range"));
