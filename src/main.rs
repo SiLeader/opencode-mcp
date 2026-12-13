@@ -43,7 +43,7 @@ async fn run() -> Result<()> {
         let _instance_lock = config.lock_instance()?;
         let (mut opencode, client) =
             ManagedServer::start(&config.opencode.binary, &config.server.data_dir).await?;
-        let result = serve(config, client, Sandbox::direct(), Some(&mut opencode)).await;
+        let result = serve(config, client, Sandbox::Direct, Some(&mut opencode)).await;
         opencode.stop().await;
         return result;
     }

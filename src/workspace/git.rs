@@ -364,21 +364,27 @@ impl Worktree {
         command
     }
 
+    fn name_diff(&self, revisions: &[&str]) -> Command {
+        let mut command = self.command();
+        command
+            .args([
+                "diff",
+                "--name-only",
+                "--no-renames",
+                "--no-ext-diff",
+                "--no-textconv",
+                "-z",
+            ])
+            .args(revisions)
+            .arg("--");
+        command
+    }
+
     async fn inspect_changes(&self, base: &str, scope: &Scope, mode: Mode) -> Result<Vec<String>> {
-        let mut commands = [self.command(), self.command()];
-        commands[0].args([
-            "diff",
-            "--name-only",
-            "--no-renames",
-            "--no-ext-diff",
-            "--no-textconv",
-            "-z",
-            base,
-            "--",
-        ]);
-        commands[1].args(["ls-files", "--others", "-z"]);
+        let mut untracked = self.command();
+        untracked.args(["ls-files", "--others", "-z"]);
         let mut changes = std::collections::BTreeSet::new();
-        for command in commands {
+        for command in [self.name_diff(&[base]), untracked] {
             for raw in run(command, SCAN_LIMIT)
                 .await?
                 .split(|byte| *byte == 0)
@@ -404,18 +410,10 @@ impl Worktree {
                 changes.insert(path.to_owned());
             }
         }
-        let mut staged = self.command();
-        staged.args([
-            "diff",
-            "--cached",
-            "--name-only",
-            "--no-ext-diff",
-            "--no-textconv",
-            "-z",
-            base,
-            "--",
-        ]);
-        if !run(staged, SCAN_LIMIT).await?.is_empty() {
+        if !run(self.name_diff(&["--cached", base]), SCAN_LIMIT)
+            .await?
+            .is_empty()
+        {
             return Err(Error::new(
                 "SCOPE_VIOLATION",
                 "Unexpected staged or Git metadata changes",
@@ -447,23 +445,12 @@ impl Worktree {
         private_dir: &Path,
     ) -> Result<(Snapshot, Vec<String>)> {
         self.check_registration().await?;
-        let mut diff = self.command();
-        diff.args([
-            "diff",
-            "--name-only",
-            "--no-renames",
-            "--no-ext-diff",
-            "--no-textconv",
-            "-z",
-            base,
-            "--",
-        ]);
         let mut untracked = self.command();
         exclude(&mut untracked, excludes);
         untracked.args(["ls-files", "--others", "--exclude-standard", "-z"]);
         let mut paths = std::collections::BTreeSet::new();
         let mut dropped = std::collections::BTreeSet::new();
-        for command in [diff, untracked] {
+        for command in [self.name_diff(&[base]), untracked] {
             for raw in run(command, SCAN_LIMIT)
                 .await?
                 .split(|byte| *byte == 0)
@@ -538,15 +525,9 @@ impl Worktree {
         })
     }
 
-    pub async fn diff(
-        &self,
-        from: &str,
-        to: &str,
-        path: Option<&str>,
-        limit: usize,
-    ) -> Result<Vec<u8>> {
+    pub async fn diff(&self, from: &str, to: &str, limit: usize) -> Result<Vec<u8>> {
         let mut cmd = self.command();
-        cmd.env("GIT_LITERAL_PATHSPECS", "1").args([
+        cmd.args([
             "diff",
             "--no-renames",
             "--no-ext-diff",
@@ -559,9 +540,6 @@ impl Worktree {
             to,
             "--",
         ]);
-        if let Some(path) = path {
-            cmd.arg(path);
-        }
         let bytes = run(cmd, limit).await?;
         let text = std::str::from_utf8(&bytes)
             .map_err(|_| Error::new("SCOPE_VIOLATION", "Binary changes are not permitted"))?;
@@ -586,19 +564,7 @@ impl Worktree {
     }
 
     pub async fn names(&self, from: &str, to: &str) -> Result<Vec<String>> {
-        let mut command = self.command();
-        command.args([
-            "diff",
-            "--name-only",
-            "--no-renames",
-            "--no-ext-diff",
-            "--no-textconv",
-            "-z",
-            from,
-            to,
-            "--",
-        ]);
-        let output = run(command, SCAN_LIMIT).await?;
+        let output = run(self.name_diff(&[from, to]), SCAN_LIMIT).await?;
         output
             .split(|byte| *byte == 0)
             .filter(|path| !path.is_empty())

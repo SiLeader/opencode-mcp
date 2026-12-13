@@ -47,7 +47,7 @@ impl TaskService {
                     None => "unknown",
                 };
                 json!({"alias": alias, "provider": model.provider_id, "model_id": model.model_id,
-                "availability": status, "capabilities": []})
+                "availability": status})
             })
             .collect();
         json!({"models": models})

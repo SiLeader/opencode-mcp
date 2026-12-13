@@ -128,10 +128,6 @@ impl Sandbox {
         Ok(Self::Adapter(canonical))
     }
 
-    pub const fn direct() -> Self {
-        Self::Direct
-    }
-
     async fn verify_directly(step: &VerificationStep, worktree: &Path) -> Result<StepResult> {
         let started = Instant::now();
         let spawned = Command::new(&step.program)

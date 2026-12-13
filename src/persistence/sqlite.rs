@@ -47,7 +47,6 @@ impl TryFrom<TaskRow> for Task {
 }
 
 pub struct Attempt {
-    pub number: u32,
     pub message_id: String,
     pub feedback: Option<String>,
     pub criteria: Vec<String>,
@@ -233,7 +232,6 @@ impl Store {
             );
         }
         Ok(Attempt {
-            number,
             message_id: row.0.clone(),
             feedback: row.1.clone(),
             criteria,
@@ -333,10 +331,6 @@ impl Store {
         }
         tx.commit().await?;
         Ok(task)
-    }
-
-    pub async fn dequeue(&self, queue_wait: u64) -> Result<Option<Task>> {
-        self.dequeue_matching(queue_wait, |_, _| true).await
     }
 
     pub async fn dequeue_matching(

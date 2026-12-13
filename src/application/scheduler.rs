@@ -265,12 +265,7 @@ impl TaskService {
         let (snapshot, _) = self.snapshot(&worktree, task).await?;
         let patch = Patch::new(
             worktree
-                .diff(
-                    base,
-                    &snapshot.tree,
-                    None,
-                    self.config.server.artifact_max_bytes,
-                )
+                .diff(base, &snapshot.tree, self.config.server.artifact_max_bytes)
                 .await?,
             &worktree.names(base, &snapshot.tree).await?,
         )?;
@@ -333,15 +328,7 @@ impl TaskService {
         let tree = worktree
             .restore(&trusted, &self.config.server.data_dir)
             .await?;
-        let scope = Scope::new(&task.spec.allowed_files)?;
-        let restored = worktree
-            .snapshot(
-                &task.spec.base_commit,
-                &scope,
-                task.spec.mode,
-                &self.config.server.data_dir,
-            )
-            .await?;
+        let (restored, _) = self.snapshot(&worktree, task).await?;
         if restored.tree != tree {
             return Err(Error::internal());
         }
@@ -536,7 +523,7 @@ impl TaskService {
         let max = self.config.server.artifact_max_bytes;
         let diff = Patch::new(
             worktree
-                .diff(&task.spec.base_commit, &snapshot.tree, None, max)
+                .diff(&task.spec.base_commit, &snapshot.tree, max)
                 .await?,
             &worktree
                 .names(&task.spec.base_commit, &snapshot.tree)
@@ -548,7 +535,7 @@ impl TaskService {
         if let Some(previous) = &previous {
             let diff = Patch::new(
                 worktree
-                    .diff(previous, &snapshot.tree, None, max - metadata[0].bytes)
+                    .diff(previous, &snapshot.tree, max - metadata[0].bytes)
                     .await?,
                 &worktree.names(previous, &snapshot.tree).await?,
             )?;

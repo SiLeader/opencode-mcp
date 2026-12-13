@@ -43,7 +43,11 @@ async fn queue_idempotency_and_restart_do_not_resubmit_active_attempts() {
         "CONFLICT"
     );
 
-    let task = store.dequeue(3600).await.unwrap().unwrap();
+    let task = store
+        .dequeue_matching(3600, |_, _| true)
+        .await
+        .unwrap()
+        .unwrap();
     let task = store.change(&task, State::Running).await.unwrap();
     let attempt_before = store.attempt(task.task_id, 1).await.unwrap();
 
@@ -64,10 +68,21 @@ async fn queue_idempotency_and_restart_do_not_resubmit_active_attempts() {
         attempt_before.message_id
     );
     assert_eq!(
-        store.dequeue(3600).await.unwrap().unwrap().task_id,
+        store
+            .dequeue_matching(3600, |_, _| true)
+            .await
+            .unwrap()
+            .unwrap()
+            .task_id,
         pending.task_id
     );
-    assert!(store.dequeue(3600).await.unwrap().is_none());
+    assert!(
+        store
+            .dequeue_matching(3600, |_, _| true)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -125,7 +140,11 @@ async fn retention_keeps_review_and_audit_metadata_and_retries_pending_deletion(
         .await
         .unwrap();
     let id = task.task_id;
-    let task = store.dequeue(3600).await.unwrap().unwrap();
+    let task = store
+        .dequeue_matching(3600, |_, _| true)
+        .await
+        .unwrap()
+        .unwrap();
     let task = store.change(&task, State::Running).await.unwrap();
     let task = store.change(&task, State::Verifying).await.unwrap();
     let patch = CompletedArtifact {

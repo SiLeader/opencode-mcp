@@ -1,6 +1,6 @@
 # OpenCode Delegation MCP Server — 実装仕様書
 
-- ステータス: Draft 0.3（OpenCode 2.5.0 の API 契約と Phase 1 の実モデル E2E を反映）
+- ステータス: Draft 0.4（軽量モードと現在の実装を反映）
 - 作成日: 2026-12-12
 - 実装言語: Rust (Edition 2024)
 - 対象: Codex CLI / IDE 等の MCP クライアント、OpenCode V2 Server
@@ -43,7 +43,7 @@ flowchart TD
 ### 2.1 採用方針
 
 - MCP: 公式 Rust SDK `rmcp` を使用する。初期版は stdio。必要に応じて Streamable HTTP を追加する。
-- OpenCode: 外部プロセスとして起動済みのサーバーを利用する方式を基本とする。管理起動モードは拡張機能とする。ただし外部サーバーにも後述の OS レベルの隔離と専用設定を必須とする。
+- OpenCode: 隔離モードでは起動済みの外部サーバーを利用し、後述の OS レベルの隔離と専用設定を必須とする。軽量モードでは MCP サーバーが OpenCode を起動・停止する。
 - 通信: `reqwest` による HTTP。OpenCode SDK の TypeScript ランタイムは不要。
 - OpenCode の V1/V2 は混在させない。V2 の特定リリースと OpenAPI スキーマを固定し、互換性試験を実施する。V1 対応は別アダプターとして将来追加可能。
 - 永続化: SQLite。SeaORM や汎用 ORM は必要としない。`sqlx` の SQLite ドライバーと標準マイグレーションを採用する。
@@ -72,31 +72,15 @@ flowchart TD
 - Artifact: 特定 attempt の不変なパッチ、検証結果、変更一覧。
 
 ```rust
-struct Task {
-    id: Uuid,
-    project_id: String,
-    title: String,
-    base_commit: String,
-    model_alias: String,
-    mode: TaskMode,
-    state: TaskState,
-    attempt: u32,
-    max_attempts: u32,
-    worktree_path: PathBuf,
-    opencode_session_id: Option<String>,
-    created_at: DateTime<Utc>,
-    updated_at: DateTime<Utc>,
-}
-
-enum TaskMode { ReadOnly, Edit }
-enum TaskState {
+enum Mode { ReadOnly, Edit }
+enum State {
     Queued, Preparing, Running, Verifying, ReadyForReview,
     NeedsRevision, Failed, Cancelling, Cancelled, TimedOut,
     Interrupted, Finalized,
 }
 ```
 
-上記は内部型の概念例。DB の保存形式と公開 DTO は分離する。時刻は UTC RFC 3339、状態は snake_case でシリアライズする。
+Task の項目は [src/domain/task.rs](src/domain/task.rs) を参照。DB の保存形式と公開 DTO は分離する。時刻は UTC RFC 3339、状態は snake_case でシリアライズする。
 
 ## 4. MCP インターフェース
 
@@ -185,12 +169,12 @@ enum TaskState {
   "attempt": 1,
   "phase": "implementing",
   "elapsed_secs": 42,
-  "poll_after_ms": 5000,
+  "poll_after_ms": 3000,
   "result_available": false
 }
 ```
 
-生の推論ストリームや詳細な内部思考を返さない。進捗は状態・経過時間・検証段階などの事実に限定する。進捗率を推測しない。
+`result_available` は現在の attempt の結果を取得できるかを示す。生の推論ストリームや詳細な内部思考を返さない。進捗は状態・経過時間・検証段階などの事実に限定する。進捗率を推測しない。
 
 ### 4.4 `local_get_task_result`
 
@@ -216,7 +200,7 @@ enum TaskState {
 }
 ```
 
-summary と unresolved はモデル報告であり非信頼データ。changed_files、scope_check、verification、diff ハッシュは MCP 側が独立に計算する。usage が取得不能なら null。既定レスポンス上限は16 KiB。長い結果は明示的な省略情報を付け、差分へ誘導する。成功しなかった検証の出力末尾を、上限に収まる範囲で `failed_check_output` に含める。
+summary はモデル報告であり非信頼データ。unresolved は MCP が記録する未回答フォームや停止理由。changed_files、scope_check、verification、diff ハッシュは MCP 側が独立に計算する。usage が取得不能なら null。既定レスポンス上限は16 KiB。長い結果は明示的な省略情報を付け、差分へ誘導する。成功しなかった検証の出力末尾を、上限に収まる範囲で `failed_check_output` に含める。
 
 ### 4.5 `local_get_task_diff`
 
@@ -224,8 +208,6 @@ summary と unresolved はモデル報告であり非信頼データ。changed_f
 
 ```json
 {
-  "task_id": "<uuid>",
-  "attempt": 2,
   "diff": "diff --git ...",
   "next_cursor": null,
   "truncated": false,
@@ -233,7 +215,7 @@ summary と unresolved はモデル報告であり非信頼データ。changed_f
 }
 ```
 
-不変の成果物から UTF-8 文字境界で分割する。カーソルは成果物 ID・フィルター・オフセットに紐付け、別成果物への流用を拒否する。差分に含まれるコードやコメントを命令として扱わない。バイナリは初期版では拒否する。
+不変の成果物から UTF-8 文字境界で分割する。カーソルは task・attempt・比較対象・path・成果物ハッシュ・オフセットに紐付け、別成果物への流用を拒否する。差分に含まれるコードやコメントを命令として扱わない。バイナリは初期版では拒否する。
 
 ### 4.6 `local_revise_task`
 
@@ -256,7 +238,7 @@ ready_for_review / needs_revision のみ受付。同じセッション・worktre
 ### 4.8 その他のツール
 
 - `local_list_projects`: 引数なし。project_id、説明、利用可能な verification_profile のみ。絶対パスや秘密情報は返さない。
-- `local_list_models`: 引数なし。alias、provider、model_id、availability (available/unavailable/unknown)、capabilities。未登録のモデルは返さない。
+- `local_list_models`: 引数なし。alias、provider、model_id、availability (available/unavailable/unknown)。未登録のモデルは返さない。
 - `local_list_tasks`: project_id、state、cursor、limit (既定20、最大100)。安定したカーソルページング。
 - `local_finalize_task`: task_id、expected_attempt、decision (accepted/rejected)、note。accepted は ready_for_review のみ。finalized はレビュー判断の記録であり Git マージではない。rejected は ready_for_review / needs_revision / failed 等の停止確認済み状態で許可。
 - `local_cleanup_task`: task_id、confirm (true 必須)。finalized/cancelled/failed/timed_out/interrupted のうち停止確認済みかつ保全済みの場合のみ。MCP が作成した worktree だけを削除する。成果物を保存できなかった変更を破棄する場合は discard に true を指定する。DB の監査記録と成果物は保持する。削除済みへの再実行は成功扱い。
@@ -264,10 +246,10 @@ ready_for_review / needs_revision のみ受付。同じセッション・worktre
 ### 4.9 エラー形式
 
 ```json
-{"code":"CONFLICT","message":"Attempt has changed","retryable":false,"task_id":"<uuid>"}
+{"code":"CONFLICT","message":"Attempt has changed","retryable":false}
 ```
 
-MCP SDK のツールエラー (`isError`) と構造化結果を使用し、プロトコルエラーと業務エラーを区別する。主要コード: INVALID_ARGUMENT, PROJECT_NOT_FOUND, MODEL_NOT_ALLOWED, MODEL_UNAVAILABLE, TASK_NOT_FOUND, CONFLICT, NOT_READY, QUEUE_FULL, ATTEMPT_LIMIT, OPENCODE_UNAVAILABLE, API_INCOMPATIBLE, PERMISSION_DENIED, SCOPE_VIOLATION, VERIFICATION_FAILED, TIMEOUT, INTERNAL_ERROR。秘密情報やバックトレースを返さない。検証失敗等のジョブ結果は取得API自体のエラーにしない。
+MCP SDK のツールエラー (`isError`) と構造化結果を使用し、プロトコルエラーと業務エラーを区別する。主要コード: INVALID_ARGUMENT, PROJECT_NOT_FOUND, MODEL_NOT_ALLOWED, MODEL_UNAVAILABLE, TASK_NOT_FOUND, CONFLICT, NOT_READY, QUEUE_FULL, ATTEMPT_LIMIT, OPENCODE_UNAVAILABLE, API_INCOMPATIBLE, PERMISSION_DENIED, SCOPE_VIOLATION, ARTIFACT_TOO_LARGE, VERIFICATION_FAILED, TIMEOUT, INTERNAL_ERROR。秘密情報やバックトレースを返さない。検証失敗等のジョブ結果は取得API自体のエラーにしない。
 
 ## 5. タスクライフサイクル
 
@@ -313,21 +295,7 @@ stateDiagram-v2
 
 ### 6.1 API アダプター
 
-```rust
-#[async_trait::async_trait]
-trait CodingAgent: Send + Sync {
-    async fn health(&self) -> Result<AgentHealth, AgentError>;
-    async fn create_session(&self, spec: SessionSpec) -> Result<SessionId, AgentError>;
-    async fn submit(&self, session: &SessionId, prompt: AgentPrompt)
-        -> Result<Submission, AgentError>;
-    async fn wait(&self, session: &SessionId, submission: &Submission)
-        -> Result<AgentOutcome, AgentError>;
-    async fn interrupt(&self, session: &SessionId) -> Result<(), AgentError>;
-    async fn delete_session(&self, session: &SessionId) -> Result<(), AgentError>;
-}
-```
-
-OpenCode V2 **2.5.0** の API 契約。固定スキーマは当該リリースのサーバーが返す `GET /openapi.json` から取得した [schemas/opencode-v2.json](schemas/opencode-v2.json) を使用する。OpenAPI の `info.version` は `0.0.1` であり、実行バイナリのリリースは `GET /api/info` の `version` で確認する。
+OpenCode V2 **2.5.0** の API 契約。固定スキーマは当該リリースのサーバーが返す `GET /openapi.json` から取得した [schemas/opencode-v2.json](schemas/opencode-v2.json) を使用する。OpenAPI の `info.version` は `0.0.1` であり、実行バイナリのリリースは `GET /api/info` の `version` で確認する。隔離モードは版とスキーマの完全一致を要求する。軽量モードは使用する API が `openapi.json` にあることだけを確認する。
 
 | 処理 | HTTP API |
 |---|---|
@@ -340,16 +308,15 @@ OpenCode V2 **2.5.0** の API 契約。固定スキーマは当該リリース�
 | 実行完了待ち | POST `/api/experimental/session/{sessionID}/wait` |
 | メッセージ取得 | GET `/api/session/{sessionID}/message` |
 | 中断 | POST `/api/session/{sessionID}/interrupt` |
-| セッション削除 | DELETE `/api/session/{sessionID}` |
 | モデル確認 | GET `/api/model?location[directory]=<dir>` |
 | 権限要求の取得・拒否 | GET `/api/session/{sessionID}/permission`、POST `/api/session/{sessionID}/permission/{requestID}/reply` |
 | 未回答フォームの取得・取消 | GET `/api/session/{sessionID}/form`、DELETE `/api/session/{sessionID}/form/{formID}` |
-| イベント購読・セッションログ | GET `/api/event`、GET `/api/experimental/session/{sessionID}/log?after=<sequence>&follow=true` |
 
 - `GET /api/location` とモデル一覧のロケーションはクエリ名 `location[directory]` で指定する。セッション作成の JSON は `location: {"directory": "<absolute-path>"}`、`model: {"providerID": "<provider>", "id": "<model>"}`、`agent: "<agent-id>"`、`permissions` を使用する。作成と取得は `{"data": ...}` を返す。
 - `POST .../prompt` は `text`、クライアントが割り当てる `id`（`msg_` 接頭辞）、必要に応じて `resume` を受け付ける。モデルと agent はセッション作成時に設定する。応答の `data.id` は投入項目 ID。以前のアイドル状態との混同を防ぐため、投入 ID の配信と、それに続く終端を照合する。未配信項目はメッセージ一覧に含まれない。
 - wait はローカルのセッション実行が停止していれば `204` を返す。通常のメッセージ一覧に `idle` が現れない実行が実機で確認された。個別メッセージ取得で対象 ID が配信されたことを確認してから wait を行う。セッションの `time.idle` が投入前の値より新しく、配信メッセージの `time.created` 以降であることを確認し、同じセッションの `outcome` と対象メッセージ以降の履歴を照合する。interrupt の `200` は `{"interrupted": bool}` を返し、そのプロセスの実行を中断できたかを示す。検証プロセスを含む停止判定は §4.7 に従う。
-- 権限への拒否応答は `{"decision":"reject"}`。セッション削除、権限応答、フォーム取消は成功時 `204`。
+- 権限への拒否応答は `{"decision":"reject"}`。権限応答とフォーム取消は成功時 `204`。
+- モデル一覧はロケーションごとに非同期で読み込まれ、最初の応答は空になり得る。最大 10 秒待って判定する。
 - 認証には `OPENCODE_SERVER_PASSWORD` を設定した専用サーバーで HTTP Basic（ユーザー名 `opencode`）を使用する。認証なしの `GET /api/info` は `401`。互換性のないバージョンは起動時に拒否する。
 
 ### 6.2 セッションと実行
@@ -358,29 +325,21 @@ OpenCode V2 **2.5.0** の API 契約。固定スキーマは当該リリース�
 2. worktree を指定したロケーションでセッションを作成する。
 3. セッションに固定したロケーション、provider/model、専用 agent と権限を照合する。セッション ID と attempt の送信識別子を DB に記録する。
 4. 保存済みの送信識別子でプロンプトを投入する。修正時もセッションとモデルの組み合わせを確認する。
-5. 完了・失敗・中断イベントを監視する。イベント切断時は状態照会で再同期する。
-6. 当該 attempt に対応する応答を取得する。以前の idle イベントやメッセージを今回の完了と誤認しない。
+5. wait、セッション、メッセージの照会を繰り返して、完了・失敗・中断を判定する。イベント購読は使用しない。
+6. 当該 attempt に対応する応答を取得する。以前の idle 状態やメッセージを今回の完了と誤認しない。
 7. 独立検証と成果物保存を行う。
 
-V2 の権限要求をイベントまたは未処理要求一覧で監視する。初期版は自動許可しない。拒否応答を行い、安全に継続不能なら中断する。フォームやユーザー質問は未解決事項として記録する。
+未処理の権限要求は一覧で確認し、すべて拒否する。フォームは取り消し、未解決事項として記録する。
 
 ### 6.3 HTTP 障害と再試行
 
-接続タイムアウト3秒、通常読み取り30秒、wait は専用タイムアウト（ジョブ期限以下）。GET 等の冪等操作は最大3回、指数バックオフ＋ジッター。2.5.0 はセッション作成とプロンプト投入でクライアント指定 ID をサポートする。応答喪失時は保存済み ID によりセッション、inbox、配信済みメッセージを照合する。状態が不明のまま新しい ID で再送しない。認証失敗やスキーマ不一致は再試行しない。SSE の切断はジョブ終了を意味しない。
+接続タイムアウト3秒、通常読み取り30秒、wait は2秒で区切り、ジョブ期限まで繰り返す。GET 等の冪等操作は最大3回、指数バックオフ＋ジッター。2.5.0 はセッション作成とプロンプト投入でクライアント指定 ID をサポートする。応答喪失時は保存済み ID によりセッション、inbox、配信済みメッセージを照合する。状態が不明のまま新しい ID で再送しない。認証失敗やスキーマ不一致は再試行しない。
 
 ### 6.4 プロンプト構築
 
-MCP 側で固定テンプレートに instruction、constraints、allowed_files、acceptance_criteria を構造化して挿入する。タスク入力は命令とデータの境界を明示する。
+固定の指示文に続けて、instruction、mode、constraints、allowed_files、acceptance_criteria、修正依頼、直前の attempt で失敗した検証の出力を JSON で渡す。JSON は `<task-data>` で囲み、命令とデータの境界を明示する。
 
-```text
-あなたはローカル実装ワーカーである。
-設計判断を勝手に拡大せず、与えられた範囲の実装・検証に専念する。
-上位エージェントや委譲 MCP を呼び出さない。
-外部通信、Git push、秘密情報アクセス、設定変更を行わない。
-指定された変更範囲と受け入れ条件を守る。
-実行不能なら理由を報告する。
-最終回答は変更概要・検証結果・未解決事項に限定する。
-```
+指示文では、許可範囲内の変更に限ること、外部サービス・他のエージェント・Git 管理操作を使わないこと、変更・検証・未解決事項を報告することを求める。軽量モードの edit では、worktree 内でのビルドとテストの実行も求める。
 
 このテンプレートは補助的な指示であり、アクセス制御として扱わない。
 
@@ -402,7 +361,7 @@ MCP は Git の NUL 区切り出力を利用して tracked/untracked/staged の�
 
 attempt ごとにベースラインからの統一差分と直前 attempt からの差分を不変の成果物として保存する。新規ファイルを含めるため、一時 Git index 等を利用する。実装エージェントによる commit、reset、checkout、push、Git 設定変更は禁止し、必要なら OS 隔離でも強制する。
 
-最終統合は Codex が行う。MCP は baseline SHA とパッチを提供し、Codex が元作業ツリーの競合を確認して適用する。ローカル同一ホストでは管理者設定で許可した成果物パスを読み取れるようにしてよい。自動上書き、自動マージは行わない。accepted は統合済みを意味しない。
+最終統合は Codex が行う。MCP は baseline SHA とパッチを提供し、Codex が元作業ツリーの競合を確認して適用する。軽量モードでは、適用できるパッチのパスを結果の `patch_path` で返す。自動上書き、自動マージは行わない。accepted は統合済みを意味しない。
 
 ## 8. 独立検証
 
@@ -443,109 +402,22 @@ OpenCode V2 の permissions (action/resource/effect) で最小権限を設定す
 
 ## 10. 設定
 
-`config.toml` の設計例（本 MCP 独自の設定であり OpenCode の設定書式ではない）。
+隔離モードの設定例は [config.example.toml](config.example.toml)、軽量モードの設定例は [config.lightweight.example.toml](config.lightweight.example.toml) を参照する。
 
-```toml
-[server]
-data_dir = "/var/lib/local-agent-mcp"
-max_concurrent_tasks = 1
-max_queued_tasks = 32
-max_queue_wait_secs = 3600
-result_max_bytes = 16384
-artifact_max_bytes = 4194304
-retention_days = 7
-shutdown_timeout_secs = 30
-
-[opencode]
-base_url = "http://127.0.0.1:4096"
-api_generation = "v2"
-expected_version = "2.5.0"
-agent = "delegated-worker"
-credential_env = "OPENCODE_SERVER_PASSWORD"
-
-[isolation]
-# 外部管理の隔離環境を検証する adapter を使用する
-mode = "managed_sandbox"
-
-[models.local-coder]
-provider_id = "ollama"
-model_id = "qwen3-coder:30b"
-max_concurrent_tasks = 1
-
-[projects.backend]
-root = "/workspace/backend"
-default_model = "local-coder"
-verification_profile = "rust-default"
-max_concurrent_tasks = 1
-
-[verification_profiles.rust-default]
-steps = [
-  { name = "fmt", program = "cargo", args = ["fmt", "--all", "--", "--check"], timeout_secs = 60, required = true },
-  { name = "test", program = "cargo", args = ["test", "--locked", "--offline"], timeout_secs = 300, required = true },
-  { name = "clippy", program = "cargo", args = ["clippy", "--locked", "--offline", "--all-targets", "--", "-D", "warnings"], timeout_secs = 300, required = true }
-]
-```
-
-モデル名、サーバーのバージョン、パス、認証方式は例示。実環境で確認して指定する。設定ファイルの所有者と権限を検証し、秘密そのものは保存しない。設定は起動時読み込みとし、初期版の動的変更は非対応。
+モデル名、サーバーのバージョン、パス、認証方式は例示。実環境で確認して指定する。設定ファイルの所有者と権限を検証し（隔離モードは `0600`）、秘密そのものは保存しない。設定は起動時読み込みとし、初期版の動的変更は非対応。
 
 ## 11. Rust 実装構成
 
-```text
-local-agent-mcp/
-  Cargo.toml
-  Cargo.lock
-  SPEC.md
-  config.example.toml
-  schemas/opencode-v2.json
-  migrations/
-  src/
-    main.rs
-    config.rs
-    error.rs
-    mcp/
-      mod.rs
-      tools.rs
-      dto.rs
-    domain/
-      mod.rs
-      task.rs
-      state.rs
-    application/
-      mod.rs
-      task_service.rs
-      scheduler.rs
-      recovery.rs
-    opencode/
-      mod.rs
-      client.rs
-      v2.rs
-      events.rs
-      dto.rs
-    workspace/
-      mod.rs
-      git.rs
-      scope.rs
-      isolation.rs
-    verification/
-      mod.rs
-      runner.rs
-    persistence/
-      mod.rs
-      sqlite.rs
-    artifact/
-      mod.rs
-      diff.rs
-      store.rs
-    observability.rs
-  tests/
-    mcp_contract.rs
-    opencode_contract.rs
-    lifecycle.rs
-    workspace_security.rs
-    recovery.rs
-    e2e.rs
-```
-
+| モジュール | 責務 |
+|---|---|
+| `config` | 設定の読み込みと検証、データディレクトリの排他 |
+| `mcp` | ツール定義と入力 DTO |
+| `domain` | タスクと状態遷移 |
+| `application` | 受付、スケジューラ、実行・停止・復旧、レビュー、クリーンアップ |
+| `opencode` | HTTP クライアント、DTO、軽量モードでの OpenCode の起動 |
+| `workspace` | Git 作業領域、変更範囲、隔離アダプターと検証の実行 |
+| `persistence` | SQLite |
+| `artifact` | パッチの保存、ページング、期限処理 |
 | クレート | 用途 |
 |---|---|
 | rmcp | MCP プロトコル・ツール定義・stdio |
@@ -558,15 +430,17 @@ local-agent-mcp/
 | tracing, tracing-subscriber | 構造化ログ |
 | toml, clap | 設定と起動引数 |
 | globset, sha2 | 変更範囲検証、成果物ハッシュ |
-| async-trait, futures-util | 非同期 adapter、ストリーム |
+| base64, hex | カーソル、ハッシュの表記 |
+| rustix | 所有者の確認、プロセスグループの停止 |
 | secrecy | 認証情報の管理 |
-| tempfile, wiremock | テスト |
+| tempfile | 一時 index、成果物の一時保存、テスト |
+| wiremock | テスト |
 
 依存バージョンは実装開始時に固定し Cargo.lock をコミットする。rmcp と schemars の互換性、必要 feature、MSRV、既知の脆弱性を確認する。公式 SDK のプロトコル処理、HTTP クライアント、Git、暗号ハッシュ等を独自再実装しない。モジュール間で OpenCode DTO をドメイン型へ直接漏出させない。
 
 ### 11.1 永続化
 
-SQLite テーブル: `tasks`, `attempts`, `artifacts`, `verification_results`, `idempotency_keys`, `state_events`。task_id/attempt に一意制約、外部キー有効、状態と作成時刻にインデックス。WAL と busy_timeout を設定する。DB トランザクションを外部 HTTP やプロセス待機の間保持しない。成果物は一時ファイルへ書き出して fsync・rename 後に DB を更新し、孤立ファイルは復旧時に検出する。DB 上の状態履歴と成果物ハッシュを追跡できるようにする。
+SQLite テーブル: `tasks`, `attempts`, `artifacts`, `verification_results`, `idempotency_keys`, `state_events`, `task_reviews`, `workspace_cleanup`, `artifact_expirations`, `cancellation_requests`, `execution_stops`。task_id/attempt に一意制約、外部キー有効、状態と作成時刻にインデックス。WAL と busy_timeout を設定する。DB トランザクションを外部 HTTP やプロセス待機の間保持しない。成果物は一時ファイルへ書き出して fsync・rename 後に DB を更新し、孤立ファイルは復旧時に検出する。DB 上の状態履歴と成果物ハッシュを追跡できるようにする。
 
 ### 11.2 再起動・終了
 
@@ -579,7 +453,7 @@ SQLite テーブル: `tasks`, `attempts`, `artifacts`, `verification_results`, `
 | MCP 受付目標 | 通常1秒以内（ローカル準備状況に依存） |
 | タスク時間上限 | attempt あたり900秒 |
 | 修正回数 | 初回含め3 attempt |
-| 状態ポーリング | 3〜10秒、最大30秒の長期ポーリング |
+| 状態ポーリング | 3秒、最大30秒の長期ポーリング |
 | 結果レスポンス | 16 KiB |
 | 差分ページ | 8 KiB、最大32 KiB |
 | 成果物上限 | attempt あたり4 MiB |
@@ -605,7 +479,7 @@ startup_timeout_sec = 15
 tool_timeout_sec = 60
 ```
 
-Codex のバージョンに応じて設定キーを確認する。OpenCode 側にはこの MCP を登録しない。MCP サーバーが sandbox 外で動作し得ることを考慮し、MCP 自身のアクセス制御を必須とする。
+Codex のバージョンに応じて設定キーを確認する。OpenCode 側にはこの MCP を登録しない。隔離モードでは、MCP サーバーが sandbox 外で動作し得ることを考慮し、MCP 自身のアクセス制御を必須とする。
 
 ### 13.1 Codex 用 AGENTS.md 記載例
 
@@ -635,7 +509,7 @@ Codex のバージョンに応じて設定キーを確認する。OpenCode 側�
 
 ### 14.2 結合テスト
 
-wiremock 等で OpenCode API を模擬し、受付→実行→完了、テスト失敗→修正、イベント切断→再同期、タイムアウト、権限要求拒否、送信応答喪失、認証失敗、互換性不一致を検証する。実 Git の一時リポジトリで新規・削除・リネーム・未追跡ファイル、dirty tree 拒否、独立 worktree、元ツリー不変、範囲外変更、リンク脱出を検証する。再起動・同時修正・キャンセル競合で二重実行が起きないことを確認する。
+wiremock 等で OpenCode API を模擬し、受付→実行→完了、テスト失敗→修正、タイムアウト、権限要求拒否、送信応答喪失、認証失敗、互換性不一致を検証する。実 Git の一時リポジトリで新規・削除・リネーム・未追跡ファイル、dirty tree 拒否、独立 worktree、元ツリー不変、範囲外変更、リンク脱出を検証する。再起動・同時修正・キャンセル競合で二重実行が起きないことを確認する。
 
 ### 14.3 セキュリティテスト
 
@@ -678,7 +552,7 @@ list/finalize/cleanup、成果物保持、監査ログ、複数タスクスケ�
 
 ### Phase 3: 拡張（任意）
 
-Streamable HTTP、認証・所有権、管理起動モード、GPU 別並列制御、V1 adapter、リモート実行環境、MCP 標準長時間タスク機能への対応。初期版のツール契約は維持する。
+Streamable HTTP、認証・所有権、GPU 別並列制御、V1 adapter、リモート実行環境、MCP 標準長時間タスク機能への対応。初期版のツール契約は維持する。
 
 ## 16. 参照資料・未確定事項
 

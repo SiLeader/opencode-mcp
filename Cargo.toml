@@ -12,7 +12,7 @@ globset = "0.4"
 hex = "0.4"
 jiff = "1"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "query"] }
-rmcp = { version = "3.12.1", default-features = false, features = ["base64", "server", "macros", "transport-io"] }
+rmcp = { version = "3.12.1", default-features = false, features = ["server", "macros", "transport-io"] }
 rustix = { version = "1", features = ["process", "fs"] }
 schemars = { version = "1", features = ["uuid1"] }
 secrecy = "0.10"

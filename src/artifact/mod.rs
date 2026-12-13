@@ -31,7 +31,7 @@ impl Comparison {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
 pub struct Change {
     pub path: String,
     pub kind: &'static str,

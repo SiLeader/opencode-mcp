@@ -99,7 +99,7 @@ pub struct TaskSpec {
     pub max_attempts: u32,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug)]
 pub struct Task {
     pub task_id: Uuid,
     pub state: State,
