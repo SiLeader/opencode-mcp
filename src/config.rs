@@ -10,22 +10,27 @@ use anyhow::{Context, Result, ensure};
 use reqwest::Url;
 use serde::Deserialize;
 
+const MAX_INSTANCES: u32 = 16;
 pub const OPENCODE_VERSION: &str = "2.5.0";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    #[serde(default)]
     pub server: Server,
+    #[serde(default)]
     pub opencode: OpenCode,
     pub isolation: Isolation,
     pub models: BTreeMap<String, Model>,
     pub projects: BTreeMap<String, Project>,
+    #[serde(default)]
     pub verification_profiles: BTreeMap<String, VerificationProfile>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Server {
+    #[serde(default)]
     pub data_dir: PathBuf,
     #[serde(default = "one")]
     pub max_concurrent_tasks: u32,
@@ -46,17 +51,54 @@ pub struct Server {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OpenCode {
+    #[serde(default)]
     pub base_url: String,
+    #[serde(default)]
     pub api_generation: String,
+    #[serde(default)]
     pub expected_version: String,
+    #[serde(default = "default_agent")]
     pub agent: String,
+    #[serde(default)]
     pub credential_env: String,
+    /// Executable started by the lightweight mode.
+    #[serde(default = "default_binary")]
+    pub binary: String,
+}
+
+impl Default for Server {
+    fn default() -> Self {
+        Self {
+            data_dir: PathBuf::new(),
+            max_concurrent_tasks: one(),
+            max_queued_tasks: queue_size(),
+            max_queue_wait_secs: queue_wait(),
+            result_max_bytes: result_size(),
+            artifact_max_bytes: artifact_size(),
+            retention_days: retention_days(),
+            shutdown_timeout_secs: shutdown_timeout(),
+        }
+    }
+}
+
+impl Default for OpenCode {
+    fn default() -> Self {
+        Self {
+            base_url: String::new(),
+            api_generation: String::new(),
+            expected_version: String::new(),
+            agent: default_agent(),
+            credential_env: String::new(),
+            binary: default_binary(),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Isolation {
     pub mode: String,
+    #[serde(default)]
     pub adapter: PathBuf,
 }
 
@@ -75,7 +117,9 @@ pub struct Project {
     pub root: PathBuf,
     #[serde(default)]
     pub description: String,
+    #[serde(default)]
     pub default_model: String,
+    #[serde(default)]
     pub verification_profile: String,
     #[serde(default = "one")]
     pub max_concurrent_tasks: u32,
@@ -98,6 +142,12 @@ pub struct VerificationStep {
     pub required: bool,
 }
 
+fn default_agent() -> String {
+    "build".into()
+}
+fn default_binary() -> String {
+    "opencode".into()
+}
 const fn one() -> u32 {
     1
 }
@@ -165,11 +215,22 @@ impl Config {
             std::env::var_os("LOCAL_DELEGATION_WORKER").is_none(),
             "delegation workers cannot start this service"
         );
-        private(path, false)?;
         let input = fs::read_to_string(path).context("cannot read configuration")?;
         // A parser report may contain the configuration's raw text.
         let mut config: Self = toml::from_str(&input)
             .map_err(|_| anyhow::anyhow!("invalid configuration syntax or fields"))?;
+        if config.lightweight() {
+            // Other users may not change the commands and executable this file selects.
+            let metadata = path.metadata().context("cannot inspect configuration")?;
+            ensure!(
+                metadata.uid() == rustix::process::geteuid().as_raw()
+                    && metadata.mode() & 0o002 == 0,
+                "configuration must be owned by the current user and not world-writable"
+            );
+            config.apply_lightweight_defaults()?;
+        } else {
+            private(path, false)?;
+        }
         config.validate()?;
         for project in config.projects.values_mut() {
             project.root = project
@@ -179,6 +240,41 @@ impl Config {
             ensure!(project.root.is_dir(), "project root must be a directory");
         }
         Ok(config)
+    }
+
+    /// OpenCode and verification run directly as the current user, without a sandbox.
+    pub fn lightweight(&self) -> bool {
+        self.isolation.mode == "none"
+    }
+
+    fn apply_lightweight_defaults(&mut self) -> Result<()> {
+        if self.server.data_dir.as_os_str().is_empty() {
+            let state = std::env::var_os("XDG_STATE_HOME")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .or_else(|| {
+                    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state"))
+                })
+                .context("set server.data_dir or HOME")?;
+            self.server.data_dir = state.join("local-agent-mcp");
+        }
+        let only_model = (self.models.len() == 1)
+            .then(|| self.models.keys().next().cloned())
+            .flatten();
+        for project in self.projects.values_mut() {
+            if project.default_model.is_empty() {
+                project.default_model = only_model
+                    .clone()
+                    .context("default_model is required when several models are registered")?;
+            }
+            if project.verification_profile.is_empty() {
+                project.verification_profile = "none".into();
+                self.verification_profiles
+                    .entry("none".into())
+                    .or_insert(VerificationProfile { steps: Vec::new() });
+            }
+        }
+        Ok(())
     }
 
     fn validate(&self) -> Result<()> {
@@ -208,6 +304,26 @@ impl Config {
             (1024..=4_194_304).contains(&self.server.artifact_max_bytes),
             "invalid artifact limit"
         );
+        if self.lightweight() {
+            ensure!(
+                self.opencode.base_url.is_empty()
+                    && self.opencode.credential_env.is_empty()
+                    && self.opencode.api_generation.is_empty()
+                    && self.opencode.expected_version.is_empty()
+                    && self.isolation.adapter.as_os_str().is_empty(),
+                "isolation mode none starts OpenCode itself; remove its server and adapter settings"
+            );
+            ensure!(
+                valid_id(&self.opencode.agent) && !self.opencode.binary.is_empty(),
+                "invalid OpenCode settings"
+            );
+        } else {
+            self.validate_managed_sandbox()?;
+        }
+        self.validate_registrations()
+    }
+
+    fn validate_managed_sandbox(&self) -> Result<()> {
         ensure!(
             self.opencode.api_generation == "v2"
                 && self.opencode.expected_version == OPENCODE_VERSION,
@@ -240,6 +356,10 @@ impl Config {
             self.isolation.mode == "managed_sandbox" && self.isolation.adapter.is_absolute(),
             "a managed sandbox adapter is required"
         );
+        Ok(())
+    }
+
+    fn validate_registrations(&self) -> Result<()> {
         ensure!(
             !self.projects.is_empty() && !self.models.is_empty(),
             "projects and models must be registered"
@@ -270,8 +390,8 @@ impl Config {
         for (name, profile) in &self.verification_profiles {
             ensure!(
                 valid_id(name)
-                    && !profile.steps.is_empty()
-                    && profile.steps.iter().any(|step| step.required),
+                    && (profile.steps.iter().any(|step| step.required)
+                        || (self.lightweight() && name == "none" && profile.steps.is_empty())),
                 "invalid verification profile"
             );
             for step in &profile.steps {
@@ -287,7 +407,34 @@ impl Config {
         Ok(())
     }
 
+    /// Lightweight servers are started once per client session, so each running server
+    /// takes the first free instance directory.
+    pub fn lock_instance(&mut self) -> Result<File> {
+        use std::os::unix::fs::DirBuilderExt;
+        let base = self.server.data_dir.clone();
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&base)
+            .context("cannot create data directory")?;
+        let base = base
+            .canonicalize()
+            .context("cannot resolve data directory")?;
+        for index in 0..MAX_INSTANCES {
+            self.server.data_dir = base.join(format!("instance-{index}"));
+            if let Some(lock) = self.try_lock_data_directory()? {
+                return Ok(lock);
+            }
+        }
+        anyhow::bail!("too many servers are using this data directory")
+    }
+
     pub fn lock_data_directory(&self) -> Result<File> {
+        self.try_lock_data_directory()?
+            .context("data directory already in use")
+    }
+
+    fn try_lock_data_directory(&self) -> Result<Option<File>> {
         let path = &self.server.data_dir;
         if !path.exists() {
             let mut builder = fs::DirBuilder::new();
@@ -306,8 +453,11 @@ impl Config {
             .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
             .open(path.join("server.lock"))
             .context("cannot open exclusive server lock")?;
-        lock.try_lock().context("data directory already in use")?;
-        Ok(lock)
+        match lock.try_lock() {
+            Ok(()) => Ok(Some(lock)),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(error)) => Err(error).context("cannot lock data directory"),
+        }
     }
 }
 

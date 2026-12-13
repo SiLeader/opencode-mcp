@@ -6,7 +6,7 @@ use uuid::Uuid;
 use crate::{
     domain::task::{Decision, State},
     error::{Error, Result},
-    workspace::{git, scope::Scope},
+    workspace::git,
 };
 
 use super::TaskService;
@@ -123,7 +123,7 @@ impl TaskService {
         }
         let task = self.store.get(id).await?;
         if task.state == State::Interrupted && decision == Decision::Rejected {
-            self.sandbox.quiesce(id).await?;
+            self.quiesce(&task).await?;
         }
         let task = self.store.finalize(id, expected, decision, note).await?;
         Ok(
@@ -131,7 +131,7 @@ impl TaskService {
         )
     }
 
-    pub async fn cleanup(&self, id: Uuid, confirm: bool) -> Result<Value> {
+    pub async fn cleanup(&self, id: Uuid, confirm: bool, discard: bool) -> Result<Value> {
         if !confirm {
             return Err(Error::invalid("Cleanup requires confirmation"));
         }
@@ -156,19 +156,17 @@ impl TaskService {
                 .projects
                 .get(&task.spec.project_id)
                 .ok_or_else(|| Error::new("PROJECT_NOT_FOUND", "Project is not registered"))?;
-            self.sandbox.quiesce(id).await?;
+            self.quiesce(&task).await?;
             let managed_path = self.worktrees.join(id.to_string());
             match tokio::fs::symlink_metadata(managed_path).await {
+                Ok(_) if discard => {}
                 Ok(_) => {
-                    self.store
-                        .preserved_baseline(id, task.attempt)
-                        .await
-                        .map_err(|_| {
-                            Error::new(
-                                "CONFLICT",
-                                "Worktree has no preserved artifact for this attempt",
-                            )
-                        })?;
+                    if !self.store.has_saved_snapshot(id, task.attempt).await? {
+                        return Err(Error::new(
+                            "CONFLICT",
+                            "Changes of the last attempt were not preserved; set discard to delete them",
+                        ));
+                    }
                     let saved = self.artifacts.previous_tree(id, task.attempt).await?;
                     let worktree = git::open(
                         &project.root,
@@ -178,19 +176,11 @@ impl TaskService {
                         true,
                     )
                     .await?;
-                    let scope = Scope::new(&task.spec.allowed_files)?;
-                    let current = worktree
-                        .snapshot(
-                            &task.spec.base_commit,
-                            &scope,
-                            task.spec.mode,
-                            &self.config.server.data_dir,
-                        )
-                        .await?;
+                    let (current, _) = self.snapshot(&worktree, &task).await?;
                     if current.tree != saved {
                         return Err(Error::new(
                             "CONFLICT",
-                            "Worktree changed after its artifact was preserved",
+                            "Worktree changed after its artifact was preserved; set discard to delete it",
                         ));
                     }
                 }
@@ -198,6 +188,7 @@ impl TaskService {
                 Err(_) => return Err(Error::internal()),
             }
             git::cleanup(&project.root, &self.worktrees, id).await?;
+            git::discard_quarantine(&self.config.server.data_dir, id).await?;
             self.store.mark_cleaned(id).await?;
         }
         Ok(json!({"task_id": id, "cleaned": true}))

@@ -169,7 +169,7 @@ async fn retention_keeps_review_and_audit_metadata_and_retries_pending_deletion(
             .code,
         "NOT_READY"
     );
-    assert_eq!(store.preserved_baseline(id, 1).await.unwrap(), "abc");
+    assert!(store.has_saved_snapshot(id, 1).await.unwrap());
     drop(store);
     let store = Store::open(&db).await.unwrap();
     assert_eq!(store.expire_before(cutoff).await.unwrap(), vec![id]);

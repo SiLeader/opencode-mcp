@@ -10,19 +10,25 @@ use crate::{
 #[derive(Deserialize, JsonSchema, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Delegate {
+    /// A new UUID. Reuse it only to retry the same request.
     pub request_id: Uuid,
     pub project_id: String,
     #[schemars(length(min = 1, max = 200))]
     pub title: String,
     #[schemars(length(min = 1, max = 32768))]
+    /// Everything the worker needs to know; it cannot see this conversation.
     pub instruction: String,
     #[serde(default)]
     pub mode: Mode,
+    /// Alias from local_list_models. Defaults to the project's model.
     pub model: Option<String>,
+    /// HEAD or a full commit SHA.
     #[serde(default = "head")]
     pub base_commit: String,
     #[serde(default)]
     #[schemars(length(max = 100))]
+    /// Repository-relative paths or globs (`*` stays within a directory, `**` does not) that
+    /// the worker may change.
     pub allowed_files: Vec<String>,
     #[serde(default)]
     #[schemars(length(max = 32))]
@@ -32,9 +38,11 @@ pub struct Delegate {
     pub verification_profile: Option<String>,
     #[serde(default = "task_timeout")]
     #[schemars(range(min = 30, max = 3600))]
+    /// Limit for one attempt, including its checks.
     pub timeout_secs: u64,
     #[serde(default = "max_attempts")]
     #[schemars(range(min = 1, max = 5))]
+    /// Includes the first attempt.
     pub max_attempts: u32,
 }
 
@@ -77,6 +85,7 @@ pub struct Status {
     #[serde(default)]
     #[schemars(range(max = 30))]
     pub wait_secs: u64,
+    /// Return at once if the task's revision already differs from this one.
     pub known_revision: Option<i64>,
 }
 
@@ -155,5 +164,9 @@ pub struct Finalize {
 #[serde(deny_unknown_fields)]
 pub struct Cleanup {
     pub task_id: Uuid,
+    /// Must be true.
     pub confirm: bool,
+    /// Also delete changes that were not preserved as a patch.
+    #[serde(default)]
+    pub discard: bool,
 }

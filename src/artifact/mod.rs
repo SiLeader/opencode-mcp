@@ -177,6 +177,10 @@ impl Artifacts {
         self.data.join(id.to_string()).join(attempt.to_string())
     }
 
+    pub fn patch_path(&self, id: Uuid, attempt: u32) -> PathBuf {
+        self.dir(id, attempt).join("baseline.patch")
+    }
+
     pub async fn saved_snapshots(&self) -> Result<Vec<(Uuid, u32)>> {
         let data = self.data.clone();
         tokio::task::spawn_blocking(move || {

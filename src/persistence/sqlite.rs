@@ -454,31 +454,29 @@ impl Store {
         serde_json::from_str(&result).map_err(|_| Error::internal())
     }
 
+    pub async fn failed_verification(&self, id: Uuid, attempt: u32) -> Result<Vec<Value>> {
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT result FROM verification_results WHERE task_id = ? AND attempt = ?
+             AND json_extract(result, '$.status') <> 'passed' ORDER BY step_index",
+        )
+        .bind(id.to_string())
+        .bind(attempt)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| serde_json::from_str(row).map_err(|_| Error::internal()))
+            .collect()
+    }
+
     pub async fn artifact_hash(&self, id: Uuid, attempt: u32, comparison: &str) -> Result<String> {
-        self.find_artifact_hash(id, attempt, comparison, false)
-            .await
-    }
-
-    pub async fn preserved_baseline(&self, id: Uuid, attempt: u32) -> Result<String> {
-        self.find_artifact_hash(id, attempt, "baseline", true).await
-    }
-
-    async fn find_artifact_hash(
-        &self,
-        id: Uuid,
-        attempt: u32,
-        comparison: &str,
-        include_expired: bool,
-    ) -> Result<String> {
         self.get(id).await?;
         sqlx::query_scalar(
             "SELECT sha256 FROM artifacts WHERE task_id = ? AND attempt = ? AND comparison = ?
-             AND (? OR NOT EXISTS(SELECT 1 FROM artifact_expirations e WHERE e.task_id = artifacts.task_id))",
+             AND NOT EXISTS(SELECT 1 FROM artifact_expirations e WHERE e.task_id = artifacts.task_id)",
         )
         .bind(id.to_string())
         .bind(attempt)
         .bind(comparison)
-        .bind(include_expired)
         .fetch_optional(&self.pool)
         .await?
         .ok_or_else(|| Error::new("NOT_READY", "The selected attempt has no diff"))

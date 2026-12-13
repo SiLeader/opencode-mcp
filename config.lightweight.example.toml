@@ -1,0 +1,23 @@
+# 軽量モード: 手元の OpenCode を現在のユーザー権限でそのまま使う
+[isolation]
+mode = "none"
+
+# 省略可。OpenCode の実行ファイルと agent
+# [opencode]
+# binary = "opencode"
+# agent = "build"
+
+# OpenCode で設定済みの provider とモデル
+[models.coder]
+provider_id = "your-provider"
+model_id = "your-model"
+
+[projects.my-app]
+root = "/absolute/path/to/my-app"
+verification_profile = "rust"
+
+# 省略可。verification_profile を指定しないプロジェクトでは独立検証を行わない
+[verification_profiles.rust]
+steps = [
+  { name = "test", program = "cargo", args = ["test"], timeout_secs = 300, required = true },
+]

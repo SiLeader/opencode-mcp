@@ -53,11 +53,54 @@ fn git() -> Command {
     command
 }
 
-async fn run(mut cmd: Command, limit: usize) -> Result<Vec<u8>> {
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(25);
+
+async fn run(cmd: Command, limit: usize) -> Result<Vec<u8>> {
+    run_for(cmd, limit, COMMAND_TIMEOUT).await
+}
+
+/// The user's global ignore file. Other global Git settings stay disabled.
+pub async fn user_excludes() -> Option<PathBuf> {
+    let home = PathBuf::from(std::env::var_os("HOME")?);
+    let configured = Command::new("/usr/bin/git")
+        .args([
+            "config",
+            "--global",
+            "--type=path",
+            "--get",
+            "core.excludesFile",
+        ])
+        .current_dir("/")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .await
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .map(|path| PathBuf::from(path.trim_end_matches('\n')));
+    let path = configured.unwrap_or_else(|| {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|path| !path.is_empty())
+            .map_or_else(|| home.join(".config"), PathBuf::from)
+            .join("git/ignore")
+    });
+    path.is_file().then_some(path)
+}
+
+fn exclude(command: &mut Command, excludes: Option<&Path>) {
+    if let Some(path) = excludes {
+        let mut setting = std::ffi::OsString::from("core.excludesFile=");
+        setting.push(path);
+        command.arg("-c").arg(setting);
+    }
+}
+
+async fn run_for(mut cmd: Command, limit: usize, duration: Duration) -> Result<Vec<u8>> {
     let failure = || Error::new("INTERNAL_ERROR", "Git operation failed");
     let mut child = cmd.spawn().map_err(|_| failure())?;
     let stdout = child.stdout.take().ok_or_else(failure)?;
-    let (code, bytes) = timeout(Duration::from_secs(25), async {
+    let (code, bytes) = timeout(duration, async {
         let mut bytes = Vec::new();
         stdout
             .take(u64::try_from(limit + 1).unwrap_or(u64::MAX))
@@ -129,6 +172,19 @@ async fn check_config(root: &Path) -> Result<()> {
 }
 
 pub async fn baseline(root: &Path, revision: &str) -> Result<String> {
+    let (sha, dirty) = inspect_baseline(root, revision, None).await?;
+    if dirty {
+        return Err(Error::invalid("Project worktree must be clean"));
+    }
+    Ok(sha)
+}
+
+/// Resolve a commit and report whether the source has uncommitted changes.
+pub async fn inspect_baseline(
+    root: &Path,
+    revision: &str,
+    excludes: Option<&Path>,
+) -> Result<(String, bool)> {
     if revision != "HEAD" && !is_full_sha(revision) {
         return Err(Error::invalid("Baseline must be HEAD or a full commit SHA"));
     }
@@ -141,6 +197,7 @@ pub async fn baseline(root: &Path, revision: &str) -> Result<String> {
     }
     check_config(root).await?;
     let mut command = at(root);
+    exclude(&mut command, excludes);
     command.args([
         "status",
         "--porcelain=v1",
@@ -148,9 +205,7 @@ pub async fn baseline(root: &Path, revision: &str) -> Result<String> {
         "--untracked-files=all",
         "--ignore-submodules=none",
     ]);
-    if !run(command, SCAN_LIMIT).await?.is_empty() {
-        return Err(Error::invalid("Project worktree must be clean"));
-    }
+    let dirty = !run(command, SCAN_LIMIT).await?.is_empty();
     let mut command = at(root);
     command.args([
         "rev-parse",
@@ -166,7 +221,7 @@ pub async fn baseline(root: &Path, revision: &str) -> Result<String> {
     if !is_full_sha(sha) {
         return Err(Error::internal());
     }
-    Ok(sha.to_owned())
+    Ok((sha.to_owned(), dirty))
 }
 
 pub async fn open(
@@ -188,7 +243,7 @@ pub async fn open(
             .args(["worktree", "add", "--detach"])
             .arg(&path)
             .arg(commit);
-        run(command, 8192).await?;
+        run_for(command, 8192, Duration::from_secs(120)).await?;
     }
     let result = Worktree {
         path,
@@ -242,7 +297,14 @@ impl Worktree {
             use std::fs;
             let error = |_| Error::internal();
             fs::create_dir_all(&quarantine).map_err(error)?;
-            let rejected = quarantine.join(uuid::Uuid::new_v4().to_string());
+            let rejected = quarantine.join(format!(
+                "{}.{}",
+                current
+                    .file_name()
+                    .ok_or_else(Error::internal)?
+                    .to_string_lossy(),
+                uuid::Uuid::new_v4()
+            ));
             let parent = current.parent().ok_or_else(Error::internal)?;
             fs::rename(&current, &rejected).map_err(error)?;
             if fs::rename(&replacement, &current).is_err() {
@@ -333,20 +395,11 @@ impl Worktree {
                     ));
                 }
                 scope.check(path)?;
-                let mut absolute = self.path.clone();
-                for element in Path::new(path).components() {
-                    absolute.push(element);
-                    match tokio::fs::symlink_metadata(&absolute).await {
-                        Ok(metadata) if metadata.is_file() || metadata.is_dir() => {}
-                        Ok(_) => {
-                            return Err(Error::new(
-                                "SCOPE_VIOLATION",
-                                "Special files and links are not permitted",
-                            ));
-                        }
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
-                        Err(_) => return Err(Error::internal()),
-                    }
+                if !self.is_regular(path).await? {
+                    return Err(Error::new(
+                        "SCOPE_VIOLATION",
+                        "Special files and links are not permitted",
+                    ));
                 }
                 changes.insert(path.to_owned());
             }
@@ -380,6 +433,81 @@ impl Worktree {
     ) -> Result<Snapshot> {
         self.check_registration().await?;
         let paths = self.inspect_changes(base, scope, mode).await?;
+        self.write_tree(base, paths, private_dir).await
+    }
+
+    /// Snapshot only the permitted changes, returning the paths that were left out.
+    /// Ignored files such as build output are not changes here.
+    pub async fn snapshot_in_scope(
+        &self,
+        base: &str,
+        scope: &Scope,
+        mode: Mode,
+        excludes: Option<&Path>,
+        private_dir: &Path,
+    ) -> Result<(Snapshot, Vec<String>)> {
+        self.check_registration().await?;
+        let mut diff = self.command();
+        diff.args([
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            "-z",
+            base,
+            "--",
+        ]);
+        let mut untracked = self.command();
+        exclude(&mut untracked, excludes);
+        untracked.args(["ls-files", "--others", "--exclude-standard", "-z"]);
+        let mut paths = std::collections::BTreeSet::new();
+        let mut dropped = std::collections::BTreeSet::new();
+        for command in [diff, untracked] {
+            for raw in run(command, SCAN_LIMIT)
+                .await?
+                .split(|byte| *byte == 0)
+                .filter(|raw| !raw.is_empty())
+            {
+                let path = String::from_utf8_lossy(raw).into_owned();
+                if mode == Mode::Edit
+                    && path.as_bytes() == raw
+                    && scope.check(&path).is_ok()
+                    && self.is_regular(&path).await?
+                {
+                    paths.insert(path);
+                } else {
+                    dropped.insert(path);
+                }
+            }
+        }
+        let snapshot = self
+            .write_tree(base, paths.into_iter().collect(), private_dir)
+            .await?;
+        Ok((snapshot, dropped.into_iter().collect()))
+    }
+
+    /// Whether a changed path is absent or reached only through directories and regular files.
+    async fn is_regular(&self, path: &str) -> Result<bool> {
+        let mut absolute = self.path.clone();
+        for element in Path::new(path).components() {
+            absolute.push(element);
+            match tokio::fs::symlink_metadata(&absolute).await {
+                Ok(metadata) if metadata.is_file() || metadata.is_dir() => {}
+                Ok(_) => return Ok(false),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                Err(_) => return Err(Error::internal()),
+            }
+        }
+        Ok(true)
+    }
+
+    async fn write_tree(
+        &self,
+        base: &str,
+        paths: Vec<String>,
+        private_dir: &Path,
+    ) -> Result<Snapshot> {
         let scratch = tempfile::tempdir_in(private_dir).map_err(|_| Error::internal())?;
         let index = scratch.path().join("index");
         let mut load_index = self.command();
@@ -510,6 +638,29 @@ pub async fn cleanup(root: &Path, directory: &Path, task: Uuid) -> Result<()> {
     remove
         .args(["worktree", "remove", "--force", "--"])
         .arg(path);
-    run(remove, 8192).await?;
+    run_for(remove, 8192, Duration::from_secs(50)).await?;
     Ok(())
+}
+
+/// Delete files set aside while restoring this task's worktree.
+pub async fn discard_quarantine(private_dir: &Path, task: Uuid) -> Result<()> {
+    let quarantine = private_dir.join("quarantine");
+    tokio::task::spawn_blocking(move || {
+        let entries = match std::fs::read_dir(quarantine) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let prefix = format!("{task}.");
+        for entry in entries {
+            let entry = entry?;
+            if entry.file_name().to_string_lossy().starts_with(&prefix) {
+                std::fs::remove_dir_all(entry.path())?;
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| Error::internal())?
+    .map_err(|_| Error::internal())
 }

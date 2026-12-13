@@ -569,9 +569,10 @@ def check_task_route(parsed, method, body, identifier, worktree, model_id):
 
 
 def excerpt(raw):
-    value = raw[:4096].decode("utf-8", errors="replace")
+    value = raw.decode("utf-8", errors="replace")
     pattern = r"(?i)((?:authorization|password|secret|token|api[_-]?key)\s*[:=]\s*)[^\r\n]*"
-    return re.sub(pattern, r"\1[redacted]", value)
+    # Errors are usually at the end. Redact first so that the cut cannot hide a key.
+    return re.sub(pattern, r"\1[redacted]", value).encode()[-4096:].decode("utf-8", errors="ignore")
 
 
 class Control(socketserver.StreamRequestHandler):

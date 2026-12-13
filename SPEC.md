@@ -21,6 +21,10 @@
 
 独自 LLM エージェント、推論エンジン、コードレビュー LLM、自動マージ、汎用シェル MCP、分散ジョブ基盤、複数利用者向け認証基盤は実装しない。初期版では Codex が計画とレビューの責任を持つ。
 
+### 1.3 軽量モード
+
+`isolation.mode = "none"` は、手元の OpenCode を隔離なしで使うモード。本書の隔離、ローカル推論限定、OpenCode のバージョン固定、クリーンな元ツリー、単一プロセスの要件は `managed_sandbox` に適用し、軽量モードには適用しない。軽量モードでは範囲外の変更を失敗とせず、結果から除外して報告する。動作と制約は [README.md](README.md) を参照する。
+
 ## 2. アーキテクチャ
 
 ```mermaid
@@ -212,7 +216,7 @@ enum TaskState {
 }
 ```
 
-summary と unresolved はモデル報告であり非信頼データ。changed_files、scope_check、verification、diff ハッシュは MCP 側が独立に計算する。usage が取得不能なら null。既定レスポンス上限は16 KiB。長い結果は明示的な省略情報を付け、差分へ誘導する。
+summary と unresolved はモデル報告であり非信頼データ。changed_files、scope_check、verification、diff ハッシュは MCP 側が独立に計算する。usage が取得不能なら null。既定レスポンス上限は16 KiB。長い結果は明示的な省略情報を付け、差分へ誘導する。成功しなかった検証の出力末尾を、上限に収まる範囲で `failed_check_output` に含める。
 
 ### 4.5 `local_get_task_diff`
 
@@ -255,7 +259,7 @@ ready_for_review / needs_revision のみ受付。同じセッション・worktre
 - `local_list_models`: 引数なし。alias、provider、model_id、availability (available/unavailable/unknown)、capabilities。未登録のモデルは返さない。
 - `local_list_tasks`: project_id、state、cursor、limit (既定20、最大100)。安定したカーソルページング。
 - `local_finalize_task`: task_id、expected_attempt、decision (accepted/rejected)、note。accepted は ready_for_review のみ。finalized はレビュー判断の記録であり Git マージではない。rejected は ready_for_review / needs_revision / failed 等の停止確認済み状態で許可。
-- `local_cleanup_task`: task_id、confirm (true 必須)。finalized/cancelled/failed/timed_out/interrupted のうち停止確認済みかつ保全済みの場合のみ。MCP が作成した worktree だけを削除する。DB の監査記録と成果物は保持する。削除済みへの再実行は成功扱い。
+- `local_cleanup_task`: task_id、confirm (true 必須)。finalized/cancelled/failed/timed_out/interrupted のうち停止確認済みかつ保全済みの場合のみ。MCP が作成した worktree だけを削除する。成果物を保存できなかった変更を破棄する場合は discard に true を指定する。DB の監査記録と成果物は保持する。削除済みへの再実行は成功扱い。
 
 ### 4.9 エラー形式
 
@@ -596,6 +600,7 @@ SQLite テーブル: `tasks`, `attempts`, `artifacts`, `verification_results`, `
 [mcp_servers.local_agent]
 command = "/usr/local/bin/local-agent-mcp"
 args = ["--config", "/etc/local-agent-mcp/config.toml"]
+env_vars = ["OPENCODE_SERVER_PASSWORD"]
 startup_timeout_sec = 15
 tool_timeout_sec = 60
 ```
